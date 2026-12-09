@@ -148,6 +148,11 @@ pub fn post_json(url: &str, body: &Value) -> Result<crate::relay_agent::Reply, S
 }
 
 /// An HTTPS POST over HTTP/1.1, for an external relay.
+///
+/// One request, one answer. A 3xx is reported as a failure rather than followed:
+/// the body carries the phone's `device_secret`, so a redirect would hand that
+/// credential to whatever address the answer names - which is why the operator
+/// has to configure the final `https://` address instead.
 fn post_https_1(url: &str, payload: &[u8]) -> Result<String, String> {
     let rest = url
         .strip_prefix("https://")
@@ -179,40 +184,89 @@ fn post_https_1(url: &str, payload: &[u8]) -> Result<String, String> {
             .connect(server_name, tcp)
             .await
             .map_err(|error| format!("TLS 握手失败: {error}"))?;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = stream;
-        let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream
-            .write_all(head.as_bytes())
-            .await
-            .map_err(|error| format!("发送事件失败: {error}"))?;
-        stream
-            .write_all(payload)
-            .await
-            .map_err(|error| format!("发送事件失败: {error}"))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|error| format!("读取 relay 响应失败: {error}"))?;
-        let text = String::from_utf8_lossy(&raw);
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|value| value.parse::<u16>().ok())
-            .unwrap_or(0);
-        if !(200..300).contains(&status) {
-            return Err(format!("relay 拒绝事件: HTTP {status}"));
-        }
-        Ok(text
-            .split_once("\r\n\r\n")
-            .map(|(_, body)| body.to_owned())
-            .unwrap_or_default())
+        exchange(&mut stream, authority, &path, payload).await
     })
+}
+
+/// Send one HTTP/1.1 request on an established connection and read the answer.
+///
+/// Split from the TLS setup so the framing can be exercised without a socket: it
+/// is the part that decides whether a 3xx becomes an error, and the part that
+/// must never write a second request.
+async fn exchange<S>(
+    stream: &mut S,
+    authority: &str,
+    path: &str,
+    payload: &[u8],
+) -> Result<String, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|error| format!("发送事件失败: {error}"))?;
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|error| format!("发送事件失败: {error}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|error| format!("读取 relay 响应失败: {error}"))?;
+    reply_of(&String::from_utf8_lossy(&raw))
+}
+
+/// The body of a 2xx answer, or why the relay's answer is a failure.
+///
+/// A redirect is a failure and not a step: following one would re-send a request
+/// holding a device credential to an address nobody configured, so the answer is
+/// reported with its status and `Location` and left alone.
+fn reply_of(text: &str) -> Result<String, String> {
+    let status = text
+        .split("\r\n")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    if (300..400).contains(&status) {
+        let location = header(text, "location");
+        return Err(if location.is_empty() {
+            format!("relay 返回重定向 HTTP {status}，不跟随重定向，请填写最终的 https 地址")
+        } else {
+            format!(
+                "relay 返回重定向 HTTP {status}（Location: {location}），不跟随重定向，请填写最终的 https 地址"
+            )
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("relay 拒绝事件: HTTP {status}"));
+    }
+    Ok(text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default())
+}
+
+/// One response header, lower-cased name, empty when it was not sent.
+fn header(text: &str, name: &str) -> String {
+    text.lines()
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// A TLS configuration trusting the public roots.
@@ -243,4 +297,89 @@ pub fn es256_sign(key_pem: &str, input: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("p8 不是有效的 EC 私钥: {error}"))?;
     let signature: Signature = key.sign(input);
     Ok(signature.to_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answer bytes as a relay would send them, terminated the way a
+    /// `Connection: close` response is.
+    const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example.com/v1/events/call\r\nContent-Length: 0\r\n\r\n";
+
+    /// A redirect is refused, and the answer says which address the relay wanted
+    /// to hand the request to - that address is what the operator has to
+    /// configure when it is the one they meant.
+    #[test]
+    fn a_redirect_is_an_error_that_names_its_target() {
+        let error = reply_of(REDIRECT).expect_err("3xx 必须报错");
+        assert!(error.contains("302"), "{error}");
+        assert!(
+            error.contains("https://elsewhere.example.com"),
+            "跳转目标要报出来: {error}"
+        );
+        assert!(error.contains("不跟随重定向"), "{error}");
+        // Every redirect status, not only the two a proxy usually emits.
+        for status in [301, 303, 307, 308] {
+            let answer = REDIRECT.replace("302", &status.to_string());
+            let error = reply_of(&answer).expect_err("3xx 必须报错");
+            assert!(error.contains(&status.to_string()), "{error}");
+        }
+    }
+
+    /// A 3xx with no `Location` is still refused, which is the case a proxy sends
+    /// when it wants the client to guess.
+    #[test]
+    fn a_redirect_without_a_location_is_still_refused() {
+        let error = reply_of("HTTP/1.1 307 Temporary Redirect\r\nContent-Length: 0\r\n\r\n")
+            .expect_err("没有 Location 也是 3xx");
+        assert!(error.contains("307"), "{error}");
+        assert!(!error.contains("Location:"), "{error}");
+    }
+
+    /// The status line is what decides, not a body that happens to look like one:
+    /// a 2xx carrying a redirect-shaped body is an acceptance.
+    #[test]
+    fn only_the_status_line_decides() {
+        let answer =
+            "HTTP/1.1 202 Accepted\r\nContent-Type: text/plain\r\n\r\n{\"status\":\"302\"}";
+        assert_eq!(reply_of(answer).as_deref(), Ok("{\"status\":\"302\"}"));
+        let rejection = reply_of("HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"nope\"}")
+            .expect_err("4xx 必须报错");
+        assert!(rejection.contains("400"), "{rejection}");
+    }
+
+    /// The request is written once and never re-sent after a redirect.
+    ///
+    /// A second request would carry the same `device_secret` to whatever address
+    /// the answer named, so this counts what actually reached the wire rather than
+    /// trusting the reply parsing alone.
+    #[test]
+    fn a_redirect_is_answered_once_and_never_resent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+            server.write_all(REDIRECT.as_bytes()).await.unwrap();
+            // Half close: the client's read ends at the end of this answer, the
+            // way a real `Connection: close` response does.
+            server.shutdown().await.unwrap();
+            let outcome =
+                exchange(&mut client, "relay.example.com", "/v1/events/call", b"{}").await;
+            drop(client);
+            let mut written = Vec::new();
+            server.read_to_end(&mut written).await.unwrap();
+            let request = String::from_utf8_lossy(&written);
+            assert_eq!(
+                request.matches("POST ").count(),
+                1,
+                "跳转不得重发请求，实际写出: {request}"
+            );
+            let error = outcome.expect_err("3xx 必须报错");
+            assert!(error.contains("302"), "{error}");
+        });
+    }
 }

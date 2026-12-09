@@ -76,6 +76,26 @@ impl Target {
     }
 }
 
+/// Why a configured external relay address cannot be used, if it cannot.
+///
+/// A relay is reached over HTTPS and its redirects are not followed, because the
+/// request carries the phone's `device_secret`: a 3xx could hand that credential
+/// to an address the operator never chose. So the address has to be the final
+/// `https://` one, and a shortened or plaintext one is refused here - when it is
+/// saved, with the page still open - rather than at the first call, where it
+/// shows up as a call that never rings.
+pub fn address_error(mode: &str, configured: &str) -> Option<String> {
+    // An address in `own` mode is a leftover from the other mode: the mode is
+    // what decides which relay is in charge, so the value is not in use.
+    if mode.trim().eq_ignore_ascii_case("own") || configured.trim().is_empty() {
+        return None;
+    }
+    if configured.trim().starts_with("https://") {
+        return None;
+    }
+    Some("外部 Relay 必须是最终的 https:// 地址（不跟随重定向）".to_owned())
+}
+
 /// The credentials an event is signed with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
@@ -473,5 +493,33 @@ mod tests {
         // The base is what every event is posted to, so it must be the relay the
         // operator configured rather than something derived.
         assert_eq!(agent.target().base(), "http://127.0.0.1:1");
+    }
+
+    /// An external relay has to be a final `https://` address.
+    ///
+    /// A shortened or plaintext one cannot work: the transport sends over TLS and
+    /// does not follow redirects, so the only address that ever receives an event
+    /// is the one typed in. Saying so when it is saved is what stops a rule that
+    /// lives in the transport from surfacing as a call that does not ring.
+    #[test]
+    fn an_external_relay_address_must_be_final_https() {
+        assert_eq!(address_error("external", "https://relay.example.com"), None);
+        assert_eq!(
+            address_error("external", "  https://relay.example.com/  "),
+            None
+        );
+        for rejected in [
+            "http://relay.example.com",
+            "relay.example.com",
+            "ftp://relay.example.com",
+        ] {
+            let error = address_error("external", rejected).expect("必须被拒绝");
+            assert!(error.contains("https://"), "{rejected}: {error}");
+            assert!(error.contains("不跟随重定向"), "{rejected}: {error}");
+        }
+        // `own` mode ignores the address entirely, and an empty one means the
+        // plugin's own relay: neither is an error.
+        assert_eq!(address_error("own", "http://stale.example.com"), None);
+        assert_eq!(address_error("external", ""), None);
     }
 }

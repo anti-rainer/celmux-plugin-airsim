@@ -462,8 +462,19 @@ fn unpair(fleet: &Arc<Fleet>, request: &Request) -> Response {
     // accepting requests from the phone it was just detached from. A per-device
     // removal rewrites the whole file without that phone's line.
     agent.forget_secret();
-    if agent.paired() {
-        agent.persist_secret();
+    if agent.paired()
+        && let Err(error) = agent.persist_secret()
+    {
+        // The key is already gone from memory, so the phone stops working now;
+        // what failed is the restart. Saying so is the difference between "the
+        // operator removed it" and "it comes back tomorrow".
+        crate::log_warn!("celmux-plugin-airsim: 解除配对未能写盘: {error}");
+        return Response::error(
+            500,
+            "Internal Server Error",
+            "storage_error",
+            &format!("无法保存解除配对: {error}"),
+        );
     }
     agent.close_pairing();
     Response::ok(json!({"ok": true, "agent_id": agent.id(), "device_id": device}))
@@ -716,6 +727,26 @@ fn config_write(
     let Some(values) = payload.get("values").and_then(Value::as_object) else {
         return Response::error(400, "Bad Request", "no_values", "缺少 values");
     };
+    // An external relay is reached over HTTPS and its redirects are not followed,
+    // so the address has to be the final one. Refused here, while the page is
+    // still open, instead of at the first call - an event that fails to reach a
+    // relay is a phone that does not ring, with nothing on screen to explain it.
+    if let Some(target) = values.get("relay_target").and_then(Value::as_str) {
+        let mode = values
+            .get("relay_mode")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if relay.agent.target().is_own() {
+                    "own".to_owned()
+                } else {
+                    "external".to_owned()
+                }
+            });
+        if let Some(error) = crate::relay_agent::address_error(&mode, target) {
+            return Response::error(400, "Bad Request", "bad_relay_target", &error);
+        }
+    }
     // The assignment first, and it is the only key this route persists itself.
     //
     // Every other key is a provider setting: Celmux resolves it, hands it down at

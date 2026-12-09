@@ -275,21 +275,39 @@ impl Agent {
         }
     }
 
-    pub fn persist_secret(&self) {
+    /// Add one device's key and write it down, or refuse the pairing.
+    ///
+    /// The file is written *before* the key is installed in memory: a pairing
+    /// this process cannot record is one it forgets at the next restart, and a
+    /// restart happens on every config save and every upgrade - the phone would
+    /// be told it paired and then find a gateway that does not know it. So a
+    /// failed save is reported to the caller as a storage error instead.
+    ///
+    /// No cap on how many phones may be paired: the map is small, and refusing
+    /// the newest phone because sixteen others exist would take a working handset
+    /// off the operator for no reason.
+    pub fn pair_device(&self, device: &str, secret: Vec<u8>) -> Result<(), String> {
+        let mut keys = self.secrets();
+        keys.insert(device.to_owned(), secret.clone());
+        if let Some(store) = self.store.as_ref() {
+            store.save_all(&self.id(), &keys)?;
+        }
+        self.set_secret_for(device, secret);
+        Ok(())
+    }
+
+    /// Persist the current secret. Called by the paths that only remove one.
+    pub fn persist_secret(&self) -> Result<(), String> {
         let Some(store) = self.store.as_ref() else {
-            return;
+            return Ok(());
         };
         let keys = self.secrets();
         if keys.is_empty() {
-            return;
+            return Ok(());
         }
         // Written as one file: every phone's key goes in, so a restart keeps all
         // of them paired instead of only the most recent.
-        if let Err(error) = store.save_all(&self.id(), &keys) {
-            // Not fatal: this process still has the pairings, and the operator
-            // learns on the next restart rather than losing them now.
-            crate::log_warn!("celmux-plugin-airsim: 配对密钥未能保存: {error}");
-        }
+        store.save_all(&self.id(), &keys)
     }
 
     pub fn id(&self) -> String {
@@ -991,7 +1009,7 @@ mod tests {
             fleet.reconcile(vec![config("dji1", 8642)]).unwrap();
             let agent = fleet.list().into_iter().next().unwrap();
             agent.set_secret(vec![5; 32]);
-            agent.persist_secret();
+            agent.persist_secret().expect("密钥应当能写入");
         }
         // A fresh fleet over the same directory is what the next process has.
         let restarted = Fleet::new(&root);
@@ -1087,7 +1105,7 @@ mod tests {
             fleet.apply_configs(vec![config.clone()]);
             let agent = fleet.list()[0].clone();
             agent.set_secret(vec![4; 32]);
-            agent.persist_secret();
+            agent.persist_secret().expect("密钥应当能写入");
         }
         // A fresh process over the same directory, where the line is added
         // again rather than reconciled at startup.

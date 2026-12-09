@@ -194,11 +194,21 @@ fn claim(agent: &Arc<Agent>, ports: &crate::control::Ports, request: &Request) -
     // A phone that sent no device id cannot be filed by one; its key goes under
     // the empty name, which still verifies. It gets no row in the list, because
     // there is nothing to name the row with.
-    agent.set_secret_for(registration.device_id.trim(), secret.clone());
+    //
     // Written through the agent, which knows where it lives: a restart that
     // forgot the pairing would make the operator read six new digits every
     // time the plugin restarts, which is every config save and every upgrade.
-    agent.persist_secret();
+    // A save that fails is a pairing that would not survive that restart, so it
+    // is answered as a storage error instead of a success.
+    if let Err(error) = agent.pair_device(registration.device_id.trim(), secret.clone()) {
+        crate::log_warn!("celmux-plugin-airsim: 配对密钥未能保存，配对未生效: {error}");
+        return Response::error(
+            500,
+            "Internal Server Error",
+            "storage_error",
+            &format!("无法保存配对: {error}"),
+        );
+    }
     agent.close_pairing();
     // Keep the phone in the list the settings page shows, and mark it the one
     // whose key this agent now verifies. Recorded before the response goes out
@@ -418,6 +428,160 @@ mod tests {
     #[test]
     fn a_non_pairing_path_is_left_to_the_caller() {
         assert!(handle(&agent(), &TEST_PORTS, &request("GET", "/v1/health", "")).is_none());
+    }
+
+    /// Pair one phone through the real claim route.
+    ///
+    /// A fresh window each time, because a window is consumed by the claim it
+    /// answers - which is also what makes this the sequence an operator repeating
+    /// "pair another phone" produces. Each phone gets its own key, the way a real
+    /// app generates one per install.
+    fn pair_phone(agent: &Arc<Agent>, device: &str, secret: &[u8]) {
+        agent
+            .open_pairing(std::time::Duration::from_secs(300), "s1".to_owned())
+            .expect("配对窗口");
+        let registration = format!(
+            r#"{{"device_id":"{device}","vowlan_secret":"{}"}}"#,
+            crate::config::base64_url_encode(secret)
+        );
+        let (sealed, client_key) = agent
+            .with_pairing(|session| session.seal_for_test(registration.as_bytes()))
+            .expect("窗口还在");
+        let body = format!(
+            r#"{{"session_id":"s1","client_public_key":"{}","sealed_registration":"{}"}}"#,
+            crate::config::base64_url_encode(&client_key),
+            crate::config::base64_url_encode(&sealed)
+        );
+        let response = handle(
+            agent,
+            &TEST_PORTS,
+            &request("POST", "/pair/v1/claim", &body),
+        )
+        .expect("配对路由");
+        assert_eq!(response.status, 200, "配对应当成功");
+    }
+
+    /// Seventeen phones, seventeen working keys.
+    ///
+    /// There is no count limit: the map holds one key per phone, and refusing the
+    /// seventeenth would take a handset off the operator for a reason nothing on
+    /// screen explains. Nothing is evicted either - a pairing that silently
+    /// dropped an older phone would break calls from it with no error anywhere.
+    #[test]
+    fn a_seventeenth_phone_pairs_and_nothing_is_evicted() {
+        let agent = agent();
+        let key = |index: u8| vec![index.wrapping_add(1); 32];
+        for index in 0..17_u8 {
+            pair_phone(&agent, &format!("phone-{index}"), &key(index));
+        }
+        let secrets = agent.secrets();
+        assert_eq!(secrets.len(), 17, "17 个客户端都应当配对成功");
+        for index in 0..17_u8 {
+            assert_eq!(
+                secrets.get(&format!("phone-{index}")),
+                Some(&key(index)),
+                "第 {index} 个客户端的密钥不得被挤掉"
+            );
+        }
+        assert_eq!(agent.paired_clients().len(), 17, "列表里也应有 17 条");
+        // The verifier is what actually accepts requests, so the oldest phone and
+        // the newest must both still sign successfully - a key that is only
+        // counted but no longer checked would look paired and refuse every call.
+        let verifier = agent.verifier().expect("有密钥就有校验器");
+        for index in [0_u8, 16] {
+            let secret = key(index);
+            let nonce = format!("nonce-{index}");
+            let headers = signed_headers(&secret, &nonce);
+            let matched = verifier
+                .verify(
+                    "GET",
+                    "/v1/health",
+                    b"",
+                    &headers,
+                    std::time::SystemTime::now(),
+                )
+                .expect("每个客户端的密钥都应被接受");
+            assert_eq!(matched, format!("phone-{index}"), "签名者就是这台手机");
+        }
+    }
+
+    /// Sign one request the way the phone does, so a key can be proven usable
+    /// rather than merely present.
+    fn signed_headers(secret: &[u8], nonce: &str) -> std::collections::HashMap<String, String> {
+        use hmac::digest::KeyInit as _;
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let digest: String = Sha256::digest(b"")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let canonical = format!("GET\n/v1/health\n{digest}\n{timestamp}\n{nonce}");
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC");
+        mac.update(canonical.as_bytes());
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            crate::auth::HEADER_SIGNATURE.to_owned(),
+            crate::config::base64_url_encode(&mac.finalize().into_bytes()),
+        );
+        headers.insert(
+            crate::auth::HEADER_TIMESTAMP.to_owned(),
+            timestamp.to_string(),
+        );
+        headers.insert(crate::auth::HEADER_NONCE.to_owned(), nonce.to_owned());
+        headers
+    }
+
+    /// A pairing that cannot be written down is refused, not reported as success.
+    ///
+    /// The key would otherwise live only in memory and be forgotten at the next
+    /// restart - on every config save - leaving the phone that was told it paired
+    /// with a gateway that does not know it.
+    #[test]
+    fn a_pairing_that_cannot_be_saved_is_a_storage_error() {
+        let missing = std::env::temp_dir().join("celmux-airsim-no-such-directory");
+        let _ = std::fs::remove_dir_all(&missing);
+        let agent = Arc::new(
+            Agent::new(
+                AgentConfig {
+                    lines: vec!["dji1".to_owned()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .with_store(&missing),
+        );
+        agent
+            .open_pairing(std::time::Duration::from_secs(300), "s1".to_owned())
+            .expect("配对窗口");
+        let registration = format!(
+            r#"{{"device_id":"phone-1","vowlan_secret":"{}"}}"#,
+            crate::config::base64_url_encode(&[7_u8; 32])
+        );
+        let (sealed, client_key) = agent
+            .with_pairing(|session| session.seal_for_test(registration.as_bytes()))
+            .expect("窗口还在");
+        let body = format!(
+            r#"{{"session_id":"s1","client_public_key":"{}","sealed_registration":"{}"}}"#,
+            crate::config::base64_url_encode(&client_key),
+            crate::config::base64_url_encode(&sealed)
+        );
+        let response = handle(
+            &agent,
+            &TEST_PORTS,
+            &request("POST", "/pair/v1/claim", &body),
+        )
+        .expect("配对路由");
+        assert_eq!(response.status, 500, "写盘失败必须报错");
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], "storage_error");
+        assert!(
+            !agent.paired(),
+            "写不下就不该只留在内存里，否则重启后凭空消失"
+        );
     }
 
     /// The hint is only the tail of a device id, which is all the phone shows.

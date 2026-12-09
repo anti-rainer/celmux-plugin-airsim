@@ -117,6 +117,67 @@ pub struct CallPush {
     pub in_flight: bool,
 }
 
+/// What a ring is announced as, once the state machine has decided.
+pub struct Ring {
+    pub uuid: String,
+    pub secret: String,
+    pub generation: u64,
+}
+
+impl CallPush {
+    /// The identity to announce this ring under, or `None` when it must not be
+    /// announced again.
+    ///
+    /// Keyed on Celmux's call id alone. The caller's number is carried beside it
+    /// and never into it, because CLCC writes one slot's number as eleven digits,
+    /// with an explicit `+86`, or in `TEL:` form depending on the network: a change
+    /// of notation is not a new call, and a new UUID would make CallKit ring a
+    /// second time for one ring. A different call id - the number really changed,
+    /// the call ended and the slot rings again - is a new call and gets a fresh
+    /// identity, secret included.
+    pub fn ring(&mut self, call_id: &str) -> Option<Ring> {
+        if self.call_id == call_id {
+            // A repeat that already reached the phone must not ring again, and one
+            // still on the wire must not be doubled up.
+            if self.delivered || self.in_flight {
+                return None;
+            }
+            // A retry after a failed push: same UUID so CallKit sees one call, new
+            // generation so a relay treats it as a retry rather than a duplicate.
+            self.in_flight = true;
+            self.generation = self.generation.wrapping_add(1).max(1);
+            return Some(Ring {
+                uuid: self.uuid.clone(),
+                secret: self.secret.clone(),
+                generation: self.generation,
+            });
+        }
+        let uuid = uuid_v5_like(call_id);
+        let secret = random_call_secret();
+        *self = Self {
+            call_id: call_id.to_owned(),
+            uuid: uuid.clone(),
+            secret: secret.clone(),
+            generation: 1,
+            delivered: false,
+            in_flight: true,
+        };
+        Some(Ring {
+            uuid,
+            secret,
+            generation: 1,
+        })
+    }
+
+    /// The push for this call is over, and whether the relay took it.
+    pub fn settled(&mut self, call_id: &str, delivered: bool) {
+        if self.call_id == call_id {
+            self.in_flight = false;
+            self.delivered = delivered;
+        }
+    }
+}
+
 /// The installation-wide pair of ports the phone talks to.
 #[derive(Clone, Copy, Debug)]
 pub struct Ports {
@@ -537,6 +598,27 @@ pub fn handle_shared(
 /// combining mark from sneaking through as a single character.
 fn valid_dtmf_digit(digit: &str) -> bool {
     digit.len() == 1 && "0123456789*#".contains(digit)
+}
+
+/// The state a Celmux call event is announced to the phone as, or `None` when it
+/// is not an incoming ring at all.
+///
+/// Celmux reports a call's SIP phase; the AirSIM relay accepts only `incoming` or
+/// `waiting`. `ringing` and `early` are the same moment from the phone's side -
+/// the caller is hearing the network, not the callee - so they are mapped rather
+/// than sent through and rejected. An outgoing call is not announced here: the
+/// phone placed it, and its own control client already knows the call it made, so
+/// a direction change is a different call rather than a second identity for this
+/// one.
+fn announced_state(payload: &Value) -> Option<&'static str> {
+    if payload.get("direction").and_then(Value::as_str) != Some("incoming") {
+        return None;
+    }
+    match payload.get("state").and_then(Value::as_str) {
+        Some("ringing") | Some("early") => Some("incoming"),
+        Some("waiting") => Some("waiting"),
+        _ => None,
+    }
 }
 
 impl Control {
@@ -1186,26 +1268,10 @@ impl Control {
     }
 
     fn push_ringing_call(&self, payload: &Value) {
-        let direction = payload
-            .get("direction")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
-        // Celmux reports a call's SIP phase; the AirSIM relay only accepts
-        // `incoming` or `waiting`. `ringing` and `early` are the same moment from
-        // the phone's side - the caller is hearing the network, not the callee -
-        // so they are mapped rather than sent through and rejected.
-        if direction != "incoming" {
-            return;
-        }
-        let state = match state {
-            "ringing" | "early" => "incoming",
-            "waiting" => "waiting",
-            other => other,
+        let state = match announced_state(payload) {
+            Some(state) => state,
+            None => return,
         };
-        if !matches!(state, "incoming" | "waiting") {
-            return;
-        }
         let call_id = payload
             .get("call_id")
             .and_then(Value::as_str)
@@ -1232,31 +1298,14 @@ impl Control {
 
         // The identity of this call, decided under the lock: a repeat of the same
         // state is dropped, a retry keeps the UUID and advances the generation.
+        // Nothing about the number enters it - see [`CallPush::ring`].
         let (uuid, secret, generation) = {
             let Ok(mut push) = self.call_push.lock() else {
                 return;
             };
-            if push.call_id == call_id {
-                if push.delivered || push.in_flight {
-                    return;
-                }
-                // A retry of a call whose push failed: same UUID so CallKit sees
-                // one call, new generation so a relay treats it as a retry.
-                push.in_flight = true;
-                push.generation = push.generation.wrapping_add(1).max(1);
-                (push.uuid.clone(), push.secret.clone(), push.generation)
-            } else {
-                let uuid = uuid_v5_like(&call_id);
-                let secret = random_call_secret();
-                *push = CallPush {
-                    call_id: call_id.clone(),
-                    uuid: uuid.clone(),
-                    secret: secret.clone(),
-                    generation: 1,
-                    delivered: false,
-                    in_flight: true,
-                };
-                (uuid, secret, 1)
+            match push.ring(&call_id) {
+                Some(ring) => (ring.uuid, ring.secret, ring.generation),
+                None => return,
             }
         };
 
@@ -1309,11 +1358,8 @@ impl Control {
         std::thread::spawn(move || {
             let outcome = crate::relay_endpoint::push_incoming_call(&context, &call);
             let accepted = outcome.status.is_some_and(crate::apns::Outcome::accepted);
-            if let Ok(mut state) = push.lock()
-                && state.call_id == call.call_id
-            {
-                state.in_flight = false;
-                state.delivered = accepted;
+            if let Ok(mut state) = push.lock() {
+                state.settled(&call.call_id, accepted);
             }
         });
     }
@@ -2510,57 +2556,101 @@ mod tests {
     /// a retry rather than a stale duplicate to drop.
     #[test]
     fn a_call_rings_once_and_its_retry_keeps_the_uuid_but_advances_the_generation() {
-        let push = std::sync::Mutex::new(CallPush::default());
+        let mut push = CallPush::default();
 
         // First sighting: new identity, generation 1.
-        {
-            let mut state = push.lock().unwrap();
-            assert!(state.call_id.is_empty());
-            *state = CallPush {
-                call_id: "call-1".to_owned(),
-                uuid: uuid_v5_like("call-1"),
-                secret: "s".repeat(43),
-                generation: 1,
-                delivered: false,
-                in_flight: true,
-            };
-        }
-        let first = {
-            let state = push.lock().unwrap();
-            (state.uuid.clone(), state.generation)
-        };
+        let first = push.ring("call-1").expect("第一次响铃");
+        assert!(push.in_flight, "推送还在路上");
+
+        // A repeat while the push is on the wire is dropped: one ring, one push.
+        assert!(push.ring("call-1").is_none(), "同一通电话不得重复推");
 
         // Delivered: the same call reported ringing again is dropped, because a
         // phone must not ring twice for one call.
-        {
-            let mut state = push.lock().unwrap();
-            state.in_flight = false;
-            state.delivered = true;
-        }
-        {
-            let state = push.lock().unwrap();
-            assert!(state.delivered, "已投递的通话不应再推");
-        }
+        push.settled("call-1", true);
+        assert!(push.ring("call-1").is_none(), "已投递的通话不应再推");
 
         // A retry after a failure: same UUID, generation advanced.
-        {
-            let mut state = push.lock().unwrap();
-            state.delivered = false;
-            state.generation = state.generation.wrapping_add(1).max(1);
-        }
-        let retry = {
-            let state = push.lock().unwrap();
-            (state.uuid.clone(), state.generation)
-        };
+        push.settled("call-1", false);
+        let retry = push.ring("call-1").expect("失败后重试");
         assert_eq!(
-            retry.0, first.0,
+            retry.uuid, first.uuid,
             "重试必须复用同一个 UUID，否则 CallKit 会当成第二通电话"
         );
-        assert_eq!(retry.1, first.1 + 1, "重试必须递增 generation");
+        assert_eq!(retry.secret, first.secret, "重试必须复用媒体密钥");
+        assert_eq!(
+            retry.generation,
+            first.generation + 1,
+            "重试必须递增 generation"
+        );
+    }
 
-        // A different call gets a fresh identity.
-        let other = uuid_v5_like("call-2");
-        assert_ne!(other, first.0, "不同通话必须有不同的 UUID");
+    /// One call keeps one identity however its number is written.
+    ///
+    /// CLCC writes one slot's number as eleven digits, with an explicit `+86`, or
+    /// in `TEL:` form depending on the network. The identity is derived from
+    /// Celmux's call id and from nothing else, so all three notations name the
+    /// same call - a UUID that moved with the notation would make CallKit ring a
+    /// second time for a ring the caller made once.
+    #[test]
+    fn one_call_keeps_its_identity_however_its_number_is_written() {
+        let mut push = CallPush::default();
+        let first = push.ring("call-9").expect("第一次响铃");
+        assert_eq!(
+            first.uuid,
+            uuid_v5_like("call-9"),
+            "UUID 是 call id 的函数，号码进不去"
+        );
+
+        // The push failed, and the next report writes the number another way.
+        // Nothing about the number reaches the state machine, so the identity is
+        // the retry's: same UUID, same secret, one generation on.
+        push.settled("call-9", false);
+        let retry = push.ring("call-9").expect("重试");
+        assert_eq!(retry.uuid, first.uuid);
+        assert_eq!(retry.secret, first.secret);
+        assert_eq!(retry.generation, first.generation + 1);
+    }
+
+    /// A call that really is a different one gets a fresh identity, secret
+    /// included: the number changed under it, or the slot that was answered is
+    /// ringing again.
+    #[test]
+    fn a_different_call_on_the_same_slot_gets_a_new_identity() {
+        let mut push = CallPush::default();
+        let first = push.ring("call-1").expect("第一通");
+        push.settled("call-1", true);
+        let next = push.ring("call-2").expect("同一槽位的下一通");
+        assert_ne!(next.uuid, first.uuid, "另一通电话必须换 UUID");
+        assert_ne!(next.secret, first.secret, "媒体密钥也要换");
+        assert_eq!(next.generation, 1, "新通话从 1 开始");
+        assert_eq!(push.call_id, "call-2");
+    }
+
+    /// Only an incoming ring is announced, and only as the two states the relay
+    /// accepts. A direction change is not another way to write this call.
+    #[test]
+    fn only_an_incoming_ring_is_announced() {
+        for (state, expected) in [("ringing", "incoming"), ("early", "incoming")] {
+            assert_eq!(
+                announced_state(&json!({ "direction": "incoming", "state": state })),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            announced_state(&json!({ "direction": "incoming", "state": "waiting" })),
+            Some("waiting")
+        );
+        assert_eq!(
+            announced_state(&json!({ "direction": "outgoing", "state": "ringing" })),
+            None,
+            "本机拨出的通话不由这里推送"
+        );
+        assert_eq!(
+            announced_state(&json!({ "direction": "incoming", "state": "active" })),
+            None,
+            "已接通的通话不是来电"
+        );
     }
 
     /// Every line is named the same way: device, operator, number. The phone

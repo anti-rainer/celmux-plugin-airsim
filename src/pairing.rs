@@ -136,6 +136,35 @@ fn derive_key(shared: &[u8], session_id: &str, code: &str) -> Result<[u8; 32], S
     Ok(key)
 }
 
+/// Seal a registration the way the phone does.
+///
+/// Test-only, and deliberately the client's side of the exchange: a route test
+/// that hand-built ciphertext would only prove this module agrees with itself,
+/// while this goes through the same X25519 + HKDF + AES-GCM the app uses.
+#[cfg(test)]
+impl Session {
+    pub fn seal_for_test(&self, plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let client_secret = StaticSecret::from([9_u8; 32]);
+        let client_public = PublicKey::from(&client_secret).to_bytes();
+        let shared = client_secret.diffie_hellman(&PublicKey::from(self.public_key));
+        let key = derive_key(shared.as_bytes(), &self.id, &self.code).expect("派生密钥");
+        let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-GCM 密钥");
+        let nonce_bytes = [1_u8; 12];
+        let sealed = cipher
+            .encrypt(
+                (&nonce_bytes).into(),
+                Payload {
+                    msg: plaintext,
+                    aad: self.id.as_bytes(),
+                },
+            )
+            .expect("加密");
+        let mut combined = nonce_bytes.to_vec();
+        combined.extend_from_slice(&sealed);
+        (combined, client_public)
+    }
+}
+
 /// A uniform 6-digit code, `000000` included.
 ///
 /// Rejection sampling over a 6-digit range: taking `random % 1_000_000` would
@@ -277,26 +306,7 @@ mod tests {
     /// Seal a registration the way the client does, so the test proves the two
     /// implementations agree rather than that one agrees with itself.
     fn seal(session: &Session, plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
-        let client_secret_bytes = [9_u8; 32];
-        let client_secret = StaticSecret::from(client_secret_bytes);
-        let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_public = PublicKey::from(session.public_key);
-        let shared = client_secret.diffie_hellman(&server_public);
-        let key = derive_key(shared.as_bytes(), &session.id, &session.code).unwrap();
-        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let nonce_bytes = [1_u8; 12];
-        let sealed = cipher
-            .encrypt(
-                (&nonce_bytes).into(),
-                Payload {
-                    msg: plaintext,
-                    aad: session.id.as_bytes(),
-                },
-            )
-            .unwrap();
-        let mut combined = nonce_bytes.to_vec();
-        combined.extend_from_slice(&sealed);
-        (combined, client_public)
+        session.seal_for_test(plaintext)
     }
 
     #[test]

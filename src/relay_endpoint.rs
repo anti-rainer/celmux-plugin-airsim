@@ -1576,6 +1576,50 @@ mod tests {
         .unwrap();
         assert_eq!(wrong.status, 405);
     }
+    /// A status-notification shape buys nothing.
+    ///
+    /// Upstream's relay recognizes its own status notifications by the exact
+    /// `{event, role}` pair, and a body carrying an action or an identity on top
+    /// still goes through the ordinary validation. This gateway has no such
+    /// notification route at all, so what has to hold here is the other half of
+    /// that rule: the shape of a body never stands in for the device credential -
+    /// not with the exact two fields, and not with an action or an identity added
+    /// to them. Every route that changes something - the heartbeat the directory
+    /// reads, a dial, a call action - stays closed without one.
+    #[test]
+    fn a_status_notification_shape_is_no_credential() {
+        let context = context();
+        let fleet = paired_fleet("paired-phone");
+        for (path, body) in [
+            // The exact shape, and the same shape with an action and an identity
+            // added - the two bodies a shortcut would be tempted to recognize.
+            (
+                "/v1/events/heartbeat",
+                json!({"event": "call_state", "role": "iphone"}),
+            ),
+            (
+                "/v1/events/heartbeat",
+                json!({"event": "call_state", "role": "iphone", "action": "answer", "device_id": "paired-phone"}),
+            ),
+            (
+                "/v1/events/call",
+                json!({"event": "incoming_call", "role": "iphone"}),
+            ),
+            (
+                "/v2/commands/enqueue",
+                json!({"event": "call_state", "role": "iphone", "action": "dial", "device_id": "paired-phone", "number": "100"}),
+            ),
+            (
+                "/v2/calls/0f0e0d0c-0b0a-4908-8706-050403020100/actions",
+                json!({"event": "call_state", "role": "iphone", "action": "answer", "device_id": "paired-phone"}),
+            ),
+        ] {
+            let response = handle(&context, &fleet, &request("POST", path, body.clone()))
+                .unwrap_or_else(|| panic!("{path} 应当是 relay 路由"));
+            assert_eq!(response.status, 401, "{path} {body} 没有凭据就不能生效");
+        }
+    }
+
     /// A registered stranger may not act on the lines.
     ///
     /// This is the gap that open registration leaves: any id that registers knows
