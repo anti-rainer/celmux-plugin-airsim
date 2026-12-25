@@ -36,6 +36,8 @@ use crate::celmux::Client;
 /// the network open a call's audio, so it is verified before a single frame is
 /// accepted.
 pub const CLIENT_HELLO_PREFIX: &str = "AIRSIMVWL1 ";
+/// The call-bound handshake an updated client uses for recovery.
+pub const CLIENT_CALL_HELLO_PREFIX: &str = "AIRSIMVWL2 ";
 /// What the client waits for before it sends frames.
 pub const SERVER_READY: &[u8] = b"AIRSIMREADY";
 
@@ -57,6 +59,53 @@ pub const SAMPLE_RATE: u32 = 8_000;
 /// audio arrives before that. Long enough to cover the race, short enough that a
 /// plugin with no call does not hold a thread for the length of a call.
 const WIRE_BIND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The exact call a v2 PCM handshake is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallBinding {
+    pub agent_id: String,
+    pub backend_id: String,
+    pub android_id: String,
+}
+
+impl CallBinding {
+    pub fn body(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.agent_id, self.backend_id, self.android_id
+        )
+    }
+
+    fn parse(body: &str) -> Option<Self> {
+        let mut fields = body.split('\n');
+        let agent_id = fields.next()?;
+        let backend_id = fields.next()?;
+        let android_id = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        for value in [agent_id, backend_id, android_id] {
+            if value.trim().is_empty()
+                || value.len() > 128
+                || value.contains('\r')
+                || value.contains('\0')
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            agent_id: agent_id.to_owned(),
+            backend_id: backend_id.to_owned(),
+            android_id: android_id.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Handshake {
+    Legacy,
+    Call(CallBinding),
+}
 
 /// Accept PCM connections until the listener closes.
 ///
@@ -129,11 +178,35 @@ fn handle_shared(
             }
         }
     }
-    let Some(agent) = handshake_line(&fleet, hello.trim_end()) else {
+    let Some((agent, handshake)) = handshake_line(&fleet, hello.trim_end()) else {
         crate::log_warn!("celmux-plugin-airsim: PCM 握手无匹配线路，已拒绝（{peer}）");
         return Ok(());
     };
-    crate::log_info!("celmux-plugin-airsim: PCM 连接 {peer} 归属 {}", agent.id());
+    // A call-bound handshake names one exact live call. Refuse it before READY
+    // when that call is not the active one, so recovery can never attach audio
+    // to a different call that happened to be up.
+    let target = match &handshake {
+        Handshake::Legacy => None,
+        Handshake::Call(binding) => match active_call_binding(&client, &agent, binding) {
+            Ok(identity) => Some(identity),
+            Err(reason) => {
+                crate::log_warn!(
+                    "celmux-plugin-airsim: PCM v2 绑定校验失败（{peer}，{}）: {reason}",
+                    agent.id()
+                );
+                return Ok(());
+            }
+        },
+    };
+    crate::log_info!(
+        "celmux-plugin-airsim: PCM 连接 {peer} 归属 {}（{}）",
+        agent.id(),
+        if target.is_some() {
+            "call-scoped v2"
+        } else {
+            "v1"
+        }
+    );
     stream.write_all(SERVER_READY)?;
     stream.flush()?;
     // The handshake timeouts above exist for the handshake only. Leaving them on
@@ -142,15 +215,44 @@ fn handle_shared(
     // Celmux hanging up on a call nobody dropped.
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    bridge(stream, client, agent)
+    bridge(stream, client, agent, target)
 }
 
 /// Which line signed this handshake.
-fn handshake_line(fleet: &Fleet, hello: &str) -> Option<Arc<Agent>> {
-    fleet
-        .list()
-        .into_iter()
-        .find(|agent| verify_handshake(agent, hello))
+fn handshake_line(fleet: &Fleet, hello: &str) -> Option<(Arc<Agent>, Handshake)> {
+    fleet.list().into_iter().find_map(|agent| {
+        parse_handshake(&agent, hello, std::time::SystemTime::now())
+            .map(|handshake| (Arc::clone(&agent), handshake))
+    })
+}
+
+/// Check that a v2 binding names the one currently active call on this agent.
+fn active_call_binding(
+    client: &Arc<Client>,
+    agent: &Arc<Agent>,
+    binding: &CallBinding,
+) -> Result<crate::control_api::ActiveCallIdentity, String> {
+    if binding.agent_id != agent.id() {
+        return Err("agent_id 不匹配".to_owned());
+    }
+    let value = client
+        .calls()
+        .map_err(|error| format!("读取通话失败: {error}"))?;
+    let identity = crate::control_api::active_call_identity(&value)
+        .ok_or_else(|| "没有活动通话".to_owned())?;
+    if identity.state != "active" {
+        return Err(format!("通话状态不是 active（{}）", identity.state));
+    }
+    if identity.android_id.is_empty()
+        || identity.backend_id != binding.backend_id
+        || identity.android_id != binding.android_id
+    {
+        return Err("通话标识不匹配".to_owned());
+    }
+    if identity.line.is_empty() || !agent.exposes(&identity.line) {
+        return Err("通话不属于已暴露线路".to_owned());
+    }
+    Ok(identity)
 }
 
 /// Carry audio between one phone and one line's call.
@@ -159,7 +261,12 @@ fn handshake_line(fleet: &Fleet, hello: &str) -> Option<Arc<Agent>> {
 /// names the line, so which call the audio belongs to follows from it. A second
 /// phone on the same port names a different line, and therefore a different
 /// call - which is why the port can be shared at all.
-fn bridge(stream: TcpStream, client: Arc<Client>, agent: Arc<Agent>) -> std::io::Result<()> {
+fn bridge(
+    stream: TcpStream,
+    client: Arc<Client>,
+    agent: Arc<Agent>,
+    target: Option<crate::control_api::ActiveCallIdentity>,
+) -> std::io::Result<()> {
     // The phone decides when to open audio, and it can only do that once, at the
     // moment the call needs sound. Turning it away because the call is not
     // visible yet leaves it retrying and the first seconds of speech with nowhere
@@ -168,7 +275,11 @@ fn bridge(stream: TcpStream, client: Arc<Client>, agent: Arc<Agent>) -> std::io:
     //
     // Audio is still per call: whichever exposed line is on a call carries this
     // socket, and the line the handshake named is the only one considered.
-    let wire = match connect_wire(&client, &agent) {
+    let wire = match &target {
+        Some(identity) => connect_wire_for_call(&client, identity),
+        None => connect_wire(&client, &agent),
+    };
+    let wire = match wire {
         Ok(wire) => wire,
         Err(error) => {
             crate::log_warn!("celmux-plugin-airsim: PCM 音频通道不可用: {error}");
@@ -205,6 +316,45 @@ fn bridge(stream: TcpStream, client: Arc<Client>, agent: Arc<Agent>) -> std::io:
     let _ = upload.join();
     let _ = download.join();
     Ok(())
+}
+
+/// Open the wire for the exact call a v2 handshake named.
+fn connect_wire_for_call(
+    client: &Arc<Client>,
+    identity: &crate::control_api::ActiveCallIdentity,
+) -> Result<crate::audio_wire::Wire, String> {
+    let expected: u64 = identity
+        .android_id
+        .parse()
+        .map_err(|_| "通话标识不是 Celmux 的数字 id".to_owned())?;
+    let address = client.audio_wire_address()?;
+    let plugin_id = client.plugin_id();
+    let token = client.token();
+    let deadline = std::time::Instant::now() + WIRE_BIND_TIMEOUT;
+    loop {
+        match crate::audio_wire::Wire::connect(&address, plugin_id, token, &identity.line) {
+            Ok(Some(wire)) => {
+                if wire.call_id != expected {
+                    return Err(format!(
+                        "音频通道绑定了其他通话（期望 {expected}，实际 {}）",
+                        wire.call_id
+                    ));
+                }
+                return Ok(wire);
+            }
+            Ok(None) => {}
+            Err(crate::audio_wire::Error::Refused(detail)) => return Err(detail),
+            Err(error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(error.to_string());
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("等待 Celmux 绑定通话超时".to_owned());
+        }
+        std::thread::sleep(FRAME_INTERVAL);
+    }
 }
 
 /// Open the wire, retrying while Celmux has no call to bind yet.
@@ -274,20 +424,67 @@ fn copy_frames(mut from: TcpStream, mut to: TcpStream) {
 /// stream. An agent that has not paired accepts nothing: without a secret there
 /// is nothing to check against, and an unchecked stream would carry a stranger's
 /// audio into a live call.
+#[cfg(test)]
 fn verify_handshake(agent: &Arc<Agent>, hello: &str) -> bool {
-    let Some(secret) = agent.secret() else {
-        return false;
-    };
-    let Some(rest) = hello.strip_prefix(CLIENT_HELLO_PREFIX) else {
-        return false;
-    };
-    let mut parts = rest.split(' ');
-    let (Some(timestamp), Some(nonce), Some(signature)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    crate::auth::signature_matches(&secret, "PCM", "/v1/pcm", b"", timestamp, nonce, signature)
+    matches!(
+        parse_handshake(agent, hello, std::time::SystemTime::now()),
+        Some(Handshake::Legacy)
+    )
+}
+
+/// Parse and authenticate a PCM handshake, v1 or call-scoped v2.
+fn parse_handshake(
+    agent: &Arc<Agent>,
+    hello: &str,
+    now: std::time::SystemTime,
+) -> Option<Handshake> {
+    if let Some(rest) = hello.strip_prefix(CLIENT_HELLO_PREFIX) {
+        let secret = agent.secret()?;
+        let mut parts = rest.split(' ');
+        let (Some(timestamp), Some(nonce), Some(signature)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        return crate::auth::signature_matches(
+            &secret, "PCM", "/v1/pcm", b"", timestamp, nonce, signature,
+        )
+        .then_some(Handshake::Legacy);
+    }
+    let rest = hello.strip_prefix(CLIENT_CALL_HELLO_PREFIX)?;
+    let fields: Vec<&str> = rest.split(' ').collect();
+    if fields.len() != 4 {
+        return None;
+    }
+    let (timestamp, nonce, signature, encoded) = (fields[0], fields[1], fields[2], fields[3]);
+    if timestamp.is_empty()
+        || !(7..=128).contains(&nonce.len())
+        || !(40..=128).contains(&signature.len())
+        || encoded.is_empty()
+    {
+        return None;
+    }
+    let bytes = crate::config::base64_url_decode_standard(encoded)?;
+    if bytes.is_empty() || bytes.len() > 1024 {
+        return None;
+    }
+    let body = String::from_utf8(bytes).ok()?;
+    let binding = CallBinding::parse(&body)?;
+    let verifier = agent.verifier()?;
+    verifier
+        .verify_pcm(
+            "/v2/pcm/call",
+            binding.body().as_bytes(),
+            timestamp,
+            nonce,
+            signature,
+            now,
+        )
+        .ok()?;
+    Some(Handshake::Call(binding))
 }
 
 #[cfg(test)]
@@ -340,6 +537,52 @@ mod handshake_tests {
     fn an_unpaired_agent_accepts_nothing() {
         let line = handshake(&[7_u8; 32], 1_800_000_000, "nonce-pcm");
         assert!(!verify_handshake(&agent(None), &line));
+    }
+
+    /// Sign one call-bound v2 handshake the way the client does.
+    fn call_handshake(secret: &[u8], binding: &CallBinding, timestamp: i64, nonce: &str) -> String {
+        use base64::Engine as _;
+        let body = binding.body();
+        let canonical =
+            crate::auth::canonical("PCM", "/v2/pcm/call", body.as_bytes(), timestamp, nonce);
+        use hmac::digest::KeyInit as _;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        mac.update(canonical.as_bytes());
+        let signature = crate::config::base64_url_encode(&mac.finalize().into_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+        format!("AIRSIMVWL2 {timestamp} {nonce} {signature} {encoded}")
+    }
+
+    /// A v2 handshake is accepted once and names the exact call in its binding.
+    #[test]
+    fn a_call_bound_handshake_is_accepted_once() {
+        let secret = vec![7_u8; 32];
+        let binding = CallBinding {
+            agent_id: "celmux".to_owned(),
+            backend_id: "celmux-call-2026-12-25T13:00:00Z".to_owned(),
+            android_id: "77".to_owned(),
+        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let line = call_handshake(&secret, &binding, timestamp, "nonce-v2-1");
+        let agent = agent(Some(secret));
+        assert_eq!(
+            parse_handshake(&agent, &line, std::time::SystemTime::now()),
+            Some(Handshake::Call(binding.clone()))
+        );
+        assert!(
+            parse_handshake(&agent, &line, std::time::SystemTime::now()).is_none(),
+            "同一 nonce 不能重放"
+        );
+        let tampered = line.replace("77", "78");
+        assert!(
+            parse_handshake(&agent, &tampered, std::time::SystemTime::now()).is_none(),
+            "改动的绑定不能通过签名"
+        );
     }
 
     /// Anything that is not the handshake is not AirSIM.

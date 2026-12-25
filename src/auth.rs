@@ -147,6 +147,45 @@ impl Verifier {
         Ok(device)
     }
 
+    /// Verify the PCM handshake's signature, clock window and nonce.
+    ///
+    /// The PCM preface carries the same signature as a control request, but as
+    /// a text line rather than headers. A v2 handshake additionally binds the
+    /// exact call in its body, so the replay memo is shared with control
+    /// requests and one nonce cannot be used twice.
+    pub fn verify_pcm(
+        &self,
+        path: &str,
+        body: &[u8],
+        timestamp: &str,
+        nonce: &str,
+        signature: &str,
+        now: SystemTime,
+    ) -> Result<String, AuthError> {
+        let timestamp: i64 = timestamp.parse().map_err(|_| AuthError::BadTimestamp)?;
+        let now_seconds = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| AuthError::BadTimestamp)?
+            .as_secs() as i64;
+        if (now_seconds - timestamp).unsigned_abs() > CLOCK_WINDOW.as_secs() {
+            return Err(AuthError::OutsideWindow);
+        }
+        if nonce.is_empty() {
+            return Err(AuthError::MissingHeader("nonce"));
+        }
+        let canonical = canonical("PCM", path, body, timestamp, nonce);
+        let supplied =
+            crate::config::base64_url_decode(signature).ok_or(AuthError::SignatureMismatch)?;
+        for (device, key) in &self.keys {
+            let expected = sign(key, canonical.as_bytes());
+            if expected.ct_eq(&supplied).unwrap_u8() == 1 {
+                self.remember(nonce, now)?;
+                return Ok(device.clone());
+            }
+        }
+        Err(AuthError::SignatureMismatch)
+    }
+
     fn remember(&self, nonce: &str, now: SystemTime) -> Result<(), AuthError> {
         let mut seen = self.seen.lock().map_err(|_| AuthError::Replayed)?;
         // Anything older than the window would already fail the timestamp check,

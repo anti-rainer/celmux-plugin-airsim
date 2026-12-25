@@ -211,19 +211,23 @@ impl Agent {
     /// Report a received message.
     pub fn sms(&self, message: &SmsEvent) -> Result<Reply, String> {
         let signed = self.credentials();
-        self.post(
-            "/v1/events/sms",
-            json!({
-                "event": "incoming_sms",
-                "device_id": signed.device_id,
-                "device_secret": signed.device_secret,
-                "delivery_id": message.delivery_id,
-                "sender": message.sender,
-                "content": message.content,
-                "code": message.code,
-                "timestamp": message.timestamp,
-            }),
-        )
+        let mut body = json!({
+            "event": "incoming_sms",
+            "device_id": signed.device_id,
+            "device_secret": signed.device_secret,
+            "delivery_id": message.delivery_id,
+            "sender": message.sender,
+            "content": message.content,
+            "code": message.code,
+            "timestamp": message.timestamp,
+            "sim_slot": message.sim_slot,
+        });
+        if let Some(received_at_ms) = message.received_at_ms
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert("received_at_ms".to_owned(), json!(received_at_ms));
+        }
+        self.post("/v1/events/sms", body)
     }
 
     /// Report that a call changed phase.
@@ -399,6 +403,12 @@ pub struct SmsEvent {
     /// A verification code the relay may surface separately, when one is present.
     pub code: String,
     pub timestamp: String,
+    /// When this gateway actually received the message, in Unix milliseconds.
+    ///
+    /// A carrier timestamp can be hours old for a fresh message. The relay and
+    /// the phone use this receipt time to tell a new alert from a silent
+    /// catch-up of backlog.
+    pub received_at_ms: Option<u64>,
     /// The card this message arrived on, as the client names a slot.
     ///
     /// The push is not the authoritative copy - the agent's own message list is -

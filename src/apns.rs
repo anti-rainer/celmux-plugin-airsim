@@ -270,12 +270,45 @@ impl Pusher {
         }
     }
 
-    /// Send one ordinary (alert) push.
+    /// Send one SMS notification to the bare bundle id.
     ///
-    /// Addressed to the bare bundle id: a VoIP token needs `.voip`, an alert token
-    /// must not have it. `collapse-id` is the delivery id, so a message pushed
-    /// twice replaces itself instead of showing twice.
-    pub fn push_alert(&self, device_token: &str, payload: &Value, collapse_id: &str) -> Outcome {
+    /// A fresh message is an alert (priority 10, visible notification); a
+    /// message older than the alert window is a silent background update
+    /// (priority 5, no alert text) so a backlog does not ring for old mail.
+    /// `collapse-id` is the delivery id, so a retry replaces itself instead of
+    /// showing twice.
+    pub fn push_sms(
+        &self,
+        device_token: &str,
+        payload: &Value,
+        collapse_id: &str,
+        background: bool,
+    ) -> Outcome {
+        let expiration = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs().saturating_add(24 * 60 * 60))
+            .unwrap_or(0);
+        self.push_bundle(
+            device_token,
+            payload,
+            collapse_id,
+            if background { "background" } else { "alert" },
+            if background { "5" } else { "10" },
+            expiration,
+        )
+    }
+
+    /// Send one notification addressed to the bare bundle id.
+    #[allow(clippy::too_many_arguments)]
+    fn push_bundle(
+        &self,
+        device_token: &str,
+        payload: &Value,
+        collapse_id: &str,
+        push_type: &str,
+        priority: &str,
+        expiration: u64,
+    ) -> Outcome {
         if !self.status.ready() {
             return Outcome {
                 status: None,
@@ -300,13 +333,9 @@ impl Pusher {
         let headers = [
             ("authorization", format!("bearer {token}")),
             ("apns-topic", self.bundle_id.clone()),
-            ("apns-push-type", "alert".to_owned()),
-            // A message notification is worth delivering soon, but not at the cost
-            // of waking a sleeping radio ahead of a voice call.
-            ("apns-priority", "5".to_owned()),
-            // Stored by APNs for a while, unlike a call: a message that arrived
-            // while the phone was off is still worth seeing.
-            ("apns-expiration", "0".to_owned()),
+            ("apns-push-type", push_type.to_owned()),
+            ("apns-priority", priority.to_owned()),
+            ("apns-expiration", expiration.to_string()),
             ("apns-collapse-id", collapse_id.to_owned()),
             ("content-type", "application/json".to_owned()),
         ];

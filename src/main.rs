@@ -132,6 +132,7 @@ fn main() {
     // pairing, logs, configuration - must not travel with it: a proxy opened for
     // the relay would otherwise expose all of them to the internet.
     let relay_context = Arc::new(relay_endpoint::Context {
+        sms_deliveries: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         state: Arc::new(relay::State::persistent(&root)),
         agent: Arc::new(relay_agent::Agent::new(
             relay_agent::Target::from_mode(

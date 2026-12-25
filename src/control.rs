@@ -263,6 +263,29 @@ fn call_id_text(value: &Value) -> Option<String> {
     }
 }
 
+/// The backend call id of a dial response, in the same form `call_status` uses.
+///
+/// The phone binds PCM recovery and hang-up to this exact string, so a dial
+/// receipt naming a line label instead of the call record left recovery unable
+/// to find the call it was for.
+fn dial_backend_id(value: &Value, line_id: &str) -> String {
+    let call = value
+        .get("call")
+        .and_then(|call| call.get("call"))
+        .or_else(|| value.get("call"))
+        .unwrap_or(value);
+    let started_at = call
+        .get("started_at")
+        .or_else(|| call.get("created_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if started_at.is_empty() {
+        format!("celmux:{line_id}")
+    } else {
+        super::control_api::call_record_id(started_at)
+    }
+}
+
 /// One numeric query parameter, or `None`.
 ///
 /// The plugin's own HTTP reader drops the query string, so long-poll parameters
@@ -576,7 +599,15 @@ pub fn handle_shared(
         if agent.paired() {
             continue;
         }
-        if let Some(response) = crate::pair_endpoint::handle(&agent, ports, &request) {
+        let call_active = || {
+            client
+                .calls()
+                .ok()
+                .is_some_and(|value| crate::control_api::active_call_identity(&value).is_some())
+        };
+        if let Some(response) =
+            crate::pair_endpoint::handle_with_busy(&agent, ports, &request, &call_active)
+        {
             return response;
         }
     }
@@ -733,6 +764,10 @@ impl Control {
             // all even though pairing succeeded.
             "phone_number": self.line_phone(),
             "canonical_call_ids": true,
+            // The client only recovers an interrupted PCM socket when the agent
+            // can bind the replacement to one exact active call. We verify the
+            // `AIRSIMVWL2` binding against the live call before accepting audio.
+            "call_scoped_pcm_version": 2,
             "control_port": self.ports.control,
             "pcm_port": self.ports.pcm,
             // The cards this device offers. The client reads this from the
@@ -1132,6 +1167,7 @@ impl Control {
             content: content.to_owned(),
             code: String::new(),
             timestamp: iso_timestamp(stamp as u64),
+            received_at_ms: Some(stamp as u64),
             // The card the message arrived on. The event names the line rather than
             // the card, so the label is resolved from the line the same way the
             // message list does it - the push and the list must name the same slot,
@@ -1463,6 +1499,8 @@ impl Control {
                 content: text("content"),
                 code: String::new(),
                 timestamp: text("timestamp"),
+                received_at_ms: crate::control_api::received_at_ms(message)
+                    .and_then(|value| u64::try_from(value).ok()),
                 // Which card carried it, named as the message list names it. The
                 // operator is not on a message row, so it comes from the line the
                 // message was filed against.
@@ -1766,7 +1804,7 @@ impl Control {
                     .get(crate::auth::HEADER_NONCE)
                     .cloned()
                     .unwrap_or_default();
-                let backend_id = format!("celmux:{line_id}");
+                let backend_id = dial_backend_id(&value, &line_id);
                 let operation_proof = self.agent.proof(&format!(
                     "AIRSIM-DIAL1\n{nonce}\n{operation_id}\n{android_id}\n{backend_id}"
                 ));
@@ -1938,8 +1976,16 @@ impl Control {
             .and_then(|value| self.active_call(&value));
         let (status, android_id, backend_id, call_state, ended_at) = match active {
             Some(call) => {
-                let id = call
+                // `id` is the backend call record id; `android_id` is Celmux's
+                // own numeric call id. Both travel to the phone: the recovery
+                // handshake binds them, and actions use the numeric id.
+                let backend_id = call
                     .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let android_id = call
+                    .get("android_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
@@ -1957,16 +2003,10 @@ impl Control {
                     _ => "unknown",
                 }
                 .to_owned();
-                let line = call
-                    .get("line_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| self.agent.lines().first().cloned().unwrap_or_default())
-                    .to_owned();
                 (
                     "confirmed".to_owned(),
-                    id,
-                    format!("celmux:{line}"),
+                    android_id,
+                    backend_id,
                     call_state,
                     Value::Null,
                 )
@@ -2970,5 +3010,22 @@ mod tests {
         .expect("通话应被识别");
         assert_eq!(record["slot_index"], 1);
         assert_eq!(record["slot_id"], 9001);
+    }
+    /// A dial receipt names the same backend call id as the live status, not a
+    /// line label; recovery binds that exact id.
+    #[test]
+    fn a_dial_receipt_uses_the_call_record_id() {
+        let value = serde_json::json!({
+            "status": "accepted",
+            "call": {
+                "id": 77,
+                "started_at": "2026-12-25T13:00:00Z",
+                "line_id": "读卡器1"
+            }
+        });
+        assert_eq!(
+            dial_backend_id(&value, "读卡器1"),
+            "celmux-call-2026-12-25T13:00:00Z"
+        );
     }
 }

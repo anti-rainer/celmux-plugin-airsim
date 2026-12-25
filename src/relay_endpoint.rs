@@ -26,6 +26,11 @@ use crate::agents::Fleet;
 use crate::http::{Request, Response};
 use crate::relay::{AgentReport, SERVICE, State, VERSION};
 
+/// Which alert tokens already accepted each SMS delivery, and when.
+type SmsDeliveryLog = std::sync::Mutex<
+    std::collections::BTreeMap<String, (std::time::Instant, std::collections::BTreeSet<String>)>,
+>;
+
 /// What the relay needs to answer truthfully about the agent it fronts.
 /// The settings a running process can adopt without being restarted.
 #[derive(Clone, Default)]
@@ -59,9 +64,41 @@ pub struct Context {
     /// `relay_target`. A single code path either way: the difference is only
     /// which side holds the APNs key.
     pub agent: Arc<crate::relay_agent::Agent>,
+    /// Which alert tokens already accepted each SMS delivery.
+    ///
+    /// An APNs failure releases the token so a retry can still deliver; a
+    /// successful delivery is remembered so a duplicate Celmux event does not
+    /// ring the phone twice. This mirrors the relay's claim-before-send rule.
+    pub sms_deliveries: Arc<SmsDeliveryLog>,
 }
 
 impl Context {
+    fn claim_sms_token(&self, delivery_id: &str, token: &str) -> bool {
+        let Ok(mut deliveries) = self.sms_deliveries.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        deliveries.retain(|_, (at, _)| {
+            now.duration_since(*at) < std::time::Duration::from_secs(7 * 24 * 60 * 60)
+        });
+        let entry = deliveries
+            .entry(delivery_id.to_owned())
+            .or_insert_with(|| (now, std::collections::BTreeSet::new()));
+        entry.0 = now;
+        entry.1.insert(token.to_owned())
+    }
+
+    fn release_sms_token(&self, delivery_id: &str, token: &str) {
+        if let Ok(mut deliveries) = self.sms_deliveries.lock()
+            && let Some((_, tokens)) = deliveries.get_mut(delivery_id)
+        {
+            tokens.remove(token);
+            if tokens.is_empty() {
+                deliveries.remove(delivery_id);
+            }
+        }
+    }
+
     /// The live settings, copied.
     fn live(&self) -> LiveConfig {
         self.live
@@ -171,6 +208,10 @@ fn health() -> Response {
         "ok": true,
         "service": SERVICE,
         "version": VERSION,
+        // The routing capability the phone reads from the relay health document.
+        // E2E SMS is deliberately not advertised: this relay cannot hold or use
+        // an E2E key.
+        "capabilities": {"agent_command_routing": 1},
     }))
 }
 
@@ -475,11 +516,19 @@ pub fn deliver_sms_locally(context: &Arc<Context>, event: &crate::relay_agent::S
         // phone still gets it on its next poll, so this is not an error.
         return;
     }
-    let payload = json!({
-        "aps": {
-            "alert": {"title": event.sender, "body": event.content},
-            "sound": "default",
-        },
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    // A receipt far in the future is not a receipt; fall back to the carrier
+    // timestamp, exactly like the upstream relay does.
+    let receipt = event
+        .received_at_ms
+        .and_then(|value| i64::try_from(value).ok())
+        .filter(|value| *value > 0 && *value <= now_ms + 300_000);
+    let effective = receipt.or_else(|| crate::control_api::parse_timestamp_ms(&event.timestamp));
+    let history = effective.is_some_and(|value| value < now_ms - 15 * 60 * 1000);
+    let mut payload = json!({
         "event": "incoming_sms",
         // Which agent this message belongs to. The phone keeps several devices in
         // its history; without this a push is applied to whichever device is
@@ -488,27 +537,53 @@ pub fn deliver_sms_locally(context: &Arc<Context>, event: &crate::relay_agent::S
         "agent_id": context.agent_id(),
         "sender": event.sender,
         "content": event.content,
+        "code": event.code,
         "delivery_id": event.delivery_id,
         "timestamp": event.timestamp,
         // The card it arrived on. APNs is not the authoritative copy - the agent's
         // own list is - but a push that omits the line is what made the client
         // erase a label it already knew.
         "sim_slot": event.sim_slot,
+        "content_truncated": false,
     });
+    if let Some(receipt) = receipt {
+        payload["received_at_ms"] = json!(receipt);
+    }
+    if history {
+        payload["aps"] = json!({"content-available": 1});
+    } else {
+        payload["aps"] = json!({
+            "alert": {"title": event.sender, "body": event.content},
+            "sound": "default",
+            "thread-id": format!("airsim-sms-{}", event.sender)
+                .chars()
+                .take(64)
+                .collect::<String>(),
+            "content-available": 1,
+            "mutable-content": 1,
+        });
+    }
     // An alert push is addressed to the bare bundle id, not `<bundle>.voip`: it is
     // an ordinary notification, and the wrong topic is answered `TopicDisallowed`.
     let mut delivered = 0_usize;
     for token in &tokens {
+        if !context.claim_sms_token(&event.delivery_id, token) {
+            continue;
+        }
+        let collapse_id = format!("{}:{}", context.agent_id(), event.delivery_id);
         let outcome = context
             .pusher()
-            .push_alert(token, &payload, &event.delivery_id);
+            .push_sms(token, &payload, &collapse_id, history);
         if outcome.status.is_some_and(crate::apns::Outcome::accepted) {
             delivered += 1;
+        } else {
+            context.release_sms_token(&event.delivery_id, token);
         }
     }
     crate::log_info!(
-        "celmux-plugin-airsim: 短信推送 delivery_id={} 已受理 {}/{}",
+        "celmux-plugin-airsim: 短信推送 delivery_id={} 通道={} 已受理 {}/{}",
         event.delivery_id,
+        if history { "background" } else { "alert" },
         delivered,
         tokens.len()
     );
@@ -1331,6 +1406,7 @@ mod tests {
 
     fn context() -> Context {
         Context {
+            sms_deliveries: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
             // A relay of its own on a port nothing listens on: the routes under
             // test answer locally and never reach the agent side.
             agent: Arc::new(crate::relay_agent::Agent::new(
@@ -1378,6 +1454,7 @@ mod tests {
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["service"], json!(SERVICE));
         assert!(!body["version"].as_str().unwrap_or("").is_empty());
+        assert_eq!(body["capabilities"]["agent_command_routing"], json!(1));
     }
 
     /// Registration stores the credentials the phone generated, and a status

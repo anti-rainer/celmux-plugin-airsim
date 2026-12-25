@@ -46,6 +46,15 @@ pub struct CallRecordFacts<'a> {
     pub android_id: &'a str,
 }
 
+/// The backend call id the phone uses for one call record.
+///
+/// It is derived from the call's start time so a dial receipt, an operation
+/// lookup and the live status all name the same call; the recovery PCM handshake
+/// binds this exact string.
+pub fn call_record_id(started_at: &str) -> String {
+    format!("celmux-call-{started_at}")
+}
+
 pub fn call_record(
     number: &str,
     state: &str,
@@ -57,7 +66,7 @@ pub fn call_record(
         // The phone's own id for this call. It is opaque to the app, but the app
         // hands it back when it hangs up, so it has to be something this side can
         // still resolve - see `android_id` below.
-        "id": format!("celmux-call-{started_at}"),
+        "id": call_record_id(started_at),
         "index": 0,
         "direction": direction,
         "state": state,
@@ -88,6 +97,81 @@ pub fn call_record(
         // rather than be reconstructed from the display id.
         "android_id": facts.android_id,
     })
+}
+
+/// The identity of the one active call, in the same terms as `call_record`.
+///
+/// Used by the call-scoped PCM handshake to verify the exact call the phone
+/// names before any audio is attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCallIdentity {
+    pub backend_id: String,
+    pub android_id: String,
+    pub state: String,
+    pub line: String,
+}
+
+pub fn active_call_identity(value: &Value) -> Option<ActiveCallIdentity> {
+    let calls = match value {
+        Value::Array(rows) => rows,
+        other => other
+            .get("calls")
+            .or_else(|| other.get("active"))
+            .and_then(Value::as_array)?,
+    };
+    let row = calls.first()?;
+    let state = match row.get("state").and_then(Value::as_str).unwrap_or("active") {
+        "ringing" | "early" | "alerting" => "incoming",
+        other => other,
+    }
+    .to_owned();
+    let started_at = row
+        .get("started_at")
+        .or_else(|| row.get("created_at"))
+        .and_then(Value::as_str)
+        .unwrap_or("1970-01-01T00:00:00Z");
+    let android_id = row
+        .get("id")
+        .map(|value| match value {
+            Value::Number(number) => number.to_string(),
+            Value::String(text) => text.clone(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let line = row
+        .get("line_id")
+        .or_else(|| row.get("device_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(ActiveCallIdentity {
+        backend_id: call_record_id(started_at),
+        android_id,
+        state,
+        line,
+    })
+}
+
+/// Parse one of Celmux's UTC timestamps into Unix milliseconds.
+///
+/// Celmux formats its SQLite timestamps as `YYYY-MM-DD HH:MM:SS(.fff)+00:00`;
+/// accept the RFC3339 `T` spelling too.
+pub fn parse_timestamp_ms(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replacen(' ', "T", 1);
+    chrono::DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|parsed| parsed.timestamp_millis())
+}
+
+/// When Celmux actually received or stored this message, if it is known.
+pub fn received_at_ms(row: &Value) -> Option<i64> {
+    row.get("created_at")
+        .and_then(Value::as_str)
+        .and_then(parse_timestamp_ms)
 }
 
 /// `CallStatus` — what the app polls for call state.
@@ -264,6 +348,7 @@ pub fn sms_message(row: &Value, operator_name: &str) -> Option<Value> {
         "code": null,
         "timestamp": timestamp,
         "delivery_id": delivery,
+        "received_at_ms": received_at_ms(row),
         "direction": if outgoing { "outgoing" } else { "incoming" },
         // Which line carried it, which is what the app labels a message with.
         // The full name, not just the device: several cards live on one device
@@ -523,5 +608,34 @@ mod tests {
         });
         let message = sms_message(&row, "LoopDL").unwrap();
         assert_eq!(message["sim_slot"], "读卡器2 · LoopDL · +447464383173");
+    }
+    /// The phone uses the receipt time, not the carrier timestamp, to decide
+    /// whether a message is a fresh alert or a silent backlog update.
+    #[test]
+    fn a_message_carries_when_celmux_received_it() {
+        let row = json!({
+            "id": 41, "type": 1, "sender": "+100", "recipient": "+200",
+            "content": "hello", "timestamp": "2026-12-20T00:00:00Z",
+            "created_at": "2026-12-25 13:22:18.123+00:00",
+            "device_name": "读卡器1", "local_phone": "+200",
+        });
+        let message = sms_message(&row, "LoopDL").unwrap();
+        assert_eq!(message["received_at_ms"], 1_798_204_938_123_i64);
+        assert_eq!(message["timestamp"], "2026-12-20T00:00:00Z");
+    }
+
+    /// A call record id is derived the same way for status, dial receipts and
+    /// the recovery PCM handshake.
+    #[test]
+    fn the_active_call_identity_matches_the_call_record_id() {
+        let rows = json!([{
+            "id": 77, "state": "active", "started_at": "2026-12-25T13:00:00Z",
+            "line_id": "读卡器1", "peer": "+100",
+        }]);
+        let identity = active_call_identity(&rows).expect("active call");
+        assert_eq!(identity.backend_id, "celmux-call-2026-12-25T13:00:00Z");
+        assert_eq!(identity.android_id, "77");
+        assert_eq!(identity.state, "active");
+        assert_eq!(identity.line, "读卡器1");
     }
 }

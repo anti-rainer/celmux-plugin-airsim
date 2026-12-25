@@ -272,6 +272,31 @@ pub fn parse_registration(bytes: &[u8]) -> Result<Registration, String> {
     })
 }
 
+/// The proof that the sealed registration itself was accepted.
+///
+/// Unlike `route_proof`, this does not claim a working control/PCM route: it
+/// tells the phone the exact registration bytes were received and saved, even
+/// when the gateway is still starting its listeners. The canonical string and
+/// SHA-256 hex digest are the client's own contract.
+pub fn registration_proof(
+    secret: &[u8],
+    session_id: &str,
+    client_key: &str,
+    agent_id: &str,
+    registration: &[u8],
+) -> String {
+    use hmac::{Hmac, KeyInit as _, Mac};
+    use sha2::{Digest as _, Sha256};
+    let digest: String = Sha256::digest(registration)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let message = format!("AIRSIM-PAIR-ACK1\n{session_id}\n{client_key}\n{agent_id}\n{digest}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key length");
+    mac.update(message.as_bytes());
+    crate::config::base64_url_encode(&mac.finalize().into_bytes())
+}
+
 /// The proof that binds an agent's advertised ports to the secret the phone
 /// just sent.
 ///
@@ -445,5 +470,38 @@ mod tests {
             parse_registration(br#"{"device_id":"p2","device_secret":"","vowlan_secret":"s"}"#)
                 .unwrap();
         assert!(local.device_secret.is_none(), "空字符串不应被当成凭据");
+    }
+    /// The registration acknowledgement is bound to the exact sealed bytes,
+    /// session, client key and agent, so a different registration cannot reuse it.
+    #[test]
+    fn the_registration_proof_covers_the_exact_plaintext() {
+        let secret = b"secret-key";
+        let proof = registration_proof(secret, "s1", "ck", "celmux", b"{\"device_id\":\"p1\"}");
+        assert_eq!(
+            proof,
+            registration_proof(secret, "s1", "ck", "celmux", b"{\"device_id\":\"p1\"}")
+        );
+        assert_ne!(
+            proof,
+            registration_proof(secret, "s1", "ck", "celmux", b"{\"device_id\":\"p2\"}")
+        );
+        assert_ne!(
+            proof,
+            registration_proof(secret, "s2", "ck", "celmux", b"{\"device_id\":\"p1\"}")
+        );
+        assert_ne!(
+            proof,
+            registration_proof(secret, "s1", "ck", "other", b"{\"device_id\":\"p1\"}")
+        );
+        assert_ne!(
+            proof,
+            registration_proof(
+                b"other-key",
+                "s1",
+                "ck",
+                "celmux",
+                b"{\"device_id\":\"p1\"}"
+            )
+        );
     }
 }

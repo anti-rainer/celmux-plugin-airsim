@@ -22,14 +22,28 @@ use crate::http::{Request, Response};
 use crate::pairing::{self, Claim};
 
 /// Handle a pairing request. `None` means the path is not a pairing route.
+#[cfg(test)]
 pub fn handle(
     agent: &Arc<Agent>,
     ports: &crate::control::Ports,
     request: &Request,
 ) -> Option<Response> {
+    handle_with_busy(agent, ports, request, &|| false)
+}
+
+/// Handle a pairing request while a caller can refuse a claim during a call.
+///
+/// The refusal happens only after the claim authenticates, before any key or
+/// registration is changed - the same boundary the upstream agent uses.
+pub fn handle_with_busy(
+    agent: &Arc<Agent>,
+    ports: &crate::control::Ports,
+    request: &Request,
+    call_active: &dyn Fn() -> bool,
+) -> Option<Response> {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/pair/v1/info") => Some(info(agent)),
-        ("POST", "/pair/v1/claim") => Some(claim(agent, ports, request)),
+        ("POST", "/pair/v1/claim") => Some(claim(agent, ports, request, call_active)),
         _ => None,
     }
 }
@@ -60,6 +74,9 @@ fn info(agent: &Arc<Agent>) -> Response {
                 "expires_at": expires_at,
                 "server_time": server_time,
                 "agent_id": agent.id(),
+                // We keep the pairing receipt independent of the phone's legacy
+                // per-device id; the client only sends `pairing_client_id` when
+                // this capability is advertised.
             }))
         }
         // No window open, or the one that was open has expired. The phone reads
@@ -74,7 +91,12 @@ fn info(agent: &Arc<Agent>) -> Response {
 }
 
 /// Exchange a sealed registration for a route proof.
-fn claim(agent: &Arc<Agent>, ports: &crate::control::Ports, request: &Request) -> Response {
+fn claim(
+    agent: &Arc<Agent>,
+    ports: &crate::control::Ports,
+    request: &Request,
+    call_active: &dyn Fn() -> bool,
+) -> Response {
     let payload: Value = match serde_json::from_slice(&request.body) {
         Ok(value) => value,
         Err(error) => {
@@ -154,6 +176,14 @@ fn claim(agent: &Arc<Agent>, ports: &crate::control::Ports, request: &Request) -
             return Response::error(403, "Forbidden", "invalid_code", &error);
         }
     };
+    if call_active() {
+        return Response::error(
+            409,
+            "Conflict",
+            "call_in_progress",
+            "正在通话，已保留原配对，请在通话结束后重新打开配对窗口",
+        );
+    }
     let registration = match pairing::parse_registration(&plaintext) {
         Ok(registration) => registration,
         Err(error) => {
@@ -244,6 +274,13 @@ fn claim(agent: &Arc<Agent>, ports: &crate::control::Ports, request: &Request) -
         ports.control,
         ports.pcm,
     );
+    let registration_proof = pairing::registration_proof(
+        &secret,
+        session_id,
+        client_key_text,
+        &agent.id(),
+        &plaintext,
+    );
     // A fingerprint, never the key: enough to tell "the phone signs with the key
     // it was given" from "the phone signs with something else", which is the
     // difference between a key-transport bug and a key-lookup bug.
@@ -267,9 +304,11 @@ fn claim(agent: &Arc<Agent>, ports: &crate::control::Ports, request: &Request) -
     Response::ok(json!({
         "configured": true,
         "agent_id": agent.id(),
+        "device_name": agent.name(),
         "control_port": ports.control,
         "pcm_port": ports.pcm,
         "route_proof": proof,
+        "registration_proof": registration_proof,
         "device_id_hint": short_hint(&registration.device_id),
     }))
 }
@@ -459,6 +498,38 @@ mod tests {
         )
         .expect("配对路由");
         assert_eq!(response.status, 200, "配对应当成功");
+    }
+
+    /// A claim that authenticates during a call is refused before any key or
+    /// registration is written; the pairing window is left for after the call.
+    #[test]
+    fn a_claim_during_a_call_leaves_pairing_untouched() {
+        let agent = agent();
+        agent
+            .open_pairing(std::time::Duration::from_secs(300), "s1".to_owned())
+            .expect("配对窗口");
+        let registration = r#"{"device_id":"phone-busy","vowlan_secret":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
+        let (sealed, client_key) = agent
+            .with_pairing(|session| session.seal_for_test(registration.as_bytes()))
+            .expect("窗口还在");
+        let body = format!(
+            r#"{{"session_id":"s1","client_public_key":"{}","sealed_registration":"{}"}}"#,
+            crate::config::base64_url_encode(&client_key),
+            crate::config::base64_url_encode(&sealed)
+        );
+        let response = handle_with_busy(
+            &agent,
+            &TEST_PORTS,
+            &request("POST", "/pair/v1/claim", &body),
+            &|| true,
+        )
+        .expect("配对路由");
+        assert_eq!(response.status, 409);
+        assert!(!agent.paired(), "通话中的 claim 不得写入密钥");
+        assert!(
+            agent.with_pairing(|_| ()).is_some(),
+            "窗口应留给通话结束后的重试"
+        );
     }
 
     /// Seventeen phones, seventeen working keys.
