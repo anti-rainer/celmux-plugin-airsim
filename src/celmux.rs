@@ -51,8 +51,19 @@ pub struct Line {
     pub operator_name: String,
     #[serde(default)]
     pub local_phone: String,
+    /// The card behind this line. A Profile line carries its own ICCID; the
+    /// module's modem identity belongs to whichever card is active on the
+    /// module and can be a different one.
+    #[serde(default)]
+    pub iccid: String,
     #[serde(default)]
     pub voice_route: String,
+    /// Why the voice route is what it is, in Celmux's own words.
+    #[serde(default)]
+    pub voice_route_reason: String,
+    /// How short messages travel: `ims`, `qmi_wms`, `at` or `none`.
+    #[serde(default)]
+    pub sms_route: String,
     #[serde(default)]
     pub online: bool,
     #[serde(default)]

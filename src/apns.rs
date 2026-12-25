@@ -233,7 +233,7 @@ impl Pusher {
             // Two pushes for one call must replace each other rather than ring
             // twice; CallKit keys the second on the same UUID and would report a
             // duplicate.
-            ("apns-collapse-id", collapse_id.to_owned()),
+            ("apns-collapse-id", bounded_collapse_id(collapse_id)),
             ("content-type", "application/json".to_owned()),
         ];
         let path = format!("/3/device/{device_token}");
@@ -336,7 +336,7 @@ impl Pusher {
             ("apns-push-type", push_type.to_owned()),
             ("apns-priority", priority.to_owned()),
             ("apns-expiration", expiration.to_string()),
-            ("apns-collapse-id", collapse_id.to_owned()),
+            ("apns-collapse-id", bounded_collapse_id(collapse_id)),
             ("content-type", "application/json".to_owned()),
         ];
         let path = format!("/3/device/{device_token}");
@@ -388,6 +388,21 @@ impl Pusher {
         }
         Ok(value)
     }
+}
+
+/// A collapse id inside APNs' 64-byte limit.
+///
+/// Longer ids are rejected by APNs with `BadCollapseId`. The agent id and the
+/// delivery id are both phone-supplied strings, so the bound belongs here rather
+/// than being assumed at each call site.
+fn bounded_collapse_id(value: &str) -> String {
+    if value.len() <= 64 {
+        return value.to_owned();
+    }
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(value.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("airsim-{}", &hex[..57])
 }
 
 /// Build the ES256 JWT APNs expects.

@@ -398,9 +398,18 @@ fn active_call_with(value: &Value, slots: SlotLookup<'_>) -> Option<Value> {
     // phone: it did not ring, could not be answered, and the call screen stayed
     // empty. `early` is the same moment from the callee's side (the caller hearing
     // the network), so it maps here too.
-    let state = match row.get("state").and_then(Value::as_str).unwrap_or("active") {
-        "ringing" | "early" | "alerting" => "incoming",
-        other => other,
+    let state = match (
+        row.get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("incoming"),
+        row.get("state").and_then(Value::as_str).unwrap_or("active"),
+    ) {
+        ("incoming", "ringing" | "early" | "alerting") => "incoming",
+        // An outgoing call in Celmux's ringing/alerting phase is dialing from
+        // the phone's side. Passing `incoming` here made the app treat an
+        // outgoing call as one it could answer.
+        (_, "ringing" | "early" | "alerting") => "dialing",
+        (_, other) => other,
     };
     let direction = row
         .get("direction")
@@ -474,11 +483,31 @@ pub fn handle_shared(
     client: &Arc<Client>,
     ports: &Ports,
     relay_context: Option<Arc<crate::relay_endpoint::Context>>,
+    call_push: Arc<std::sync::Mutex<CallPush>>,
     request: Request,
 ) -> Response {
     // An unsigned liveness probe says nothing and needs no line.
     if request.path == "/healthz" {
         return Response::ok(json!({"ok": true}));
+    }
+    // The pairing endpoints are unauthenticated by design and have to stay
+    // reachable while this gateway is already paired: a second phone pairs with
+    // its own key, and the operator can re-pair a phone from the settings page
+    // without unpairing every other device first.
+    if request.path.starts_with("/pair/") {
+        let call_active = || {
+            client
+                .calls()
+                .ok()
+                .is_some_and(|value| crate::control_api::active_call_identity(&value).is_some())
+        };
+        for agent in fleet.list() {
+            if let Some(response) =
+                crate::pair_endpoint::handle_with_busy(&agent, ports, &request, &call_active)
+            {
+                return response;
+            }
+        }
     }
     // Only the requests that change something are logged with their signature
     // headers. The phone's event poll runs every 25 seconds for as long as it is
@@ -564,7 +593,7 @@ pub fn handle_shared(
                 agent,
                 ports: *ports,
                 relay_context: relay_context.clone(),
-                call_push: Arc::new(std::sync::Mutex::new(CallPush::default())),
+                call_push: Arc::clone(&call_push),
                 acked_messages,
                 // Which phone signed this request. Every proof this side returns
                 // is checked by that phone against its own key, so answering it
@@ -595,22 +624,6 @@ pub fn handle_shared(
     }
     // Before any line has paired, the only thing worth answering is the pairing
     // exchange itself, which is what a phone that is about to pair asks for.
-    for agent in fleet.list() {
-        if agent.paired() {
-            continue;
-        }
-        let call_active = || {
-            client
-                .calls()
-                .ok()
-                .is_some_and(|value| crate::control_api::active_call_identity(&value).is_some())
-        };
-        if let Some(response) =
-            crate::pair_endpoint::handle_with_busy(&agent, ports, &request, &call_active)
-        {
-            return response;
-        }
-    }
     if fleet.list().iter().all(|agent| !agent.paired()) {
         return Response::error(
             503,
@@ -883,6 +896,36 @@ impl Control {
             .unwrap_or_default()
     }
 
+    /// The lines this agent exposes right now, in Celmux's order.
+    ///
+    /// The static assignment can be empty when the operator exposes all lines
+    /// dynamically; every caller that needs "this agent's lines" has to ask
+    /// Celmux for the current list instead of reading the stored assignment.
+    fn exposed_lines(&self) -> Vec<Line> {
+        self.client
+            .lines()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|line| self.agent.exposes(&line.line_id))
+            .collect()
+    }
+
+    /// The line a request uses when the phone does not name a slot.
+    ///
+    /// The first configured line wins when there is one (preserving the old
+    /// behaviour even while it is offline); an expose-all agent has no stored
+    /// list, so its default is the first line Celmux currently exposes.
+    fn default_line_id(&self) -> String {
+        if let Some(first) = self.agent.lines().into_iter().next() {
+            return first;
+        }
+        self.exposed_lines()
+            .into_iter()
+            .next()
+            .map(|line| line.line_id)
+            .unwrap_or_default()
+    }
+
     /// The number this agent's line answers on, empty when Celmux has not
     /// learned it yet.
     ///
@@ -1020,10 +1063,10 @@ impl Control {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        // Default to the agent's first line: the app's own settings screen acts on
-        // one card at a time and may omit it.
+        // Default to the agent's first exposed line: the app's own settings
+        // screen acts on one card at a time and may omit it.
         let line_id = if line_id.is_empty() {
-            self.agent.lines().first().cloned().unwrap_or_default()
+            self.default_line_id()
         } else {
             line_id
         };
@@ -1073,32 +1116,53 @@ impl Control {
         ))
     }
 
-    /// Hold Celmux's event stream open and wake the phone's poll when it fires.
+    /// Follow Celmux's event stream for the whole process, not for one agent.
     ///
-    /// Celmux is the source: it pushes an incoming call or a received message,
-    /// and this turns that push into a revision change so the phone's long poll
-    /// answers at once instead of on its next timeout. Reconnecting is this
-    /// thread's job, because the stream ending is normal - Celmux restarting, a
-    /// config save, an upgrade.
-    pub fn follow_celmux(self: Arc<Self>) {
+    /// The follower must exist before any agent does: an installation whose
+    /// lines are added from the settings page creates its agent after startup,
+    /// and a follower tied to the agents present at boot would never start for
+    /// it. It also outlives an assignment that removes the agent without
+    /// leaving a thread holding the old one alive.
+    pub fn follow_events(
+        client: Arc<Client>,
+        fleet: Arc<crate::agents::Fleet>,
+        ports: Ports,
+        relay_context: Option<Arc<crate::relay_endpoint::Context>>,
+        call_push: Arc<std::sync::Mutex<CallPush>>,
+    ) {
         std::thread::spawn(move || {
             crate::log_info!("celmux-plugin-airsim: 开始订阅 Celmux 事件流");
             // Catch up on what happened while this process was not running, so a
             // call already ringing is not invisible until it ends.
-            match self.client.events_snapshot() {
-                Ok(_) => self.revision.bump(),
+            match client.events_snapshot() {
+                Ok(_) => {
+                    for agent in fleet.list() {
+                        agent.revision().bump();
+                    }
+                }
                 Err(error) => {
                     crate::log_warn!("celmux-plugin-airsim: 读取事件快照失败: {error}")
                 }
             }
             loop {
-                let fired = self.client.subscribe(|frame| {
+                let fired = client.subscribe(|frame| {
                     let event = frame.get("event").and_then(Value::as_str).unwrap_or("");
                     // Logged for every frame, `ready` included. Which events arrive
                     // is the one thing that cannot be inferred from the outside: a
                     // ringing call that never shows up here was never sent, and one
                     // that shows up and still goes nowhere is this side's problem.
                     crate::log_info!("celmux-plugin-airsim: 事件流收到帧 event={event}");
+                    let agents = fleet.list();
+                    let control_for = |agent: &Arc<Agent>| Control {
+                        client: Arc::clone(&client),
+                        agent: Arc::clone(agent),
+                        revision: agent.revision(),
+                        ports,
+                        relay_context: relay_context.clone(),
+                        call_push: Arc::clone(&call_push),
+                        acked_messages: agent.acked_messages(),
+                        device: None,
+                    };
                     match event {
                         // `ready` is the stream's greeting, not a change.
                         "ready" => {}
@@ -1108,10 +1172,13 @@ impl Control {
                             // not need to wake for it.
                             if let Some(payload) = frame.get("payload")
                                 && payload.get("kind").and_then(Value::as_str) == Some("received")
+                                && let Some(agent) = agents.first()
                             {
-                                self.push_received_sms(payload);
+                                control_for(agent).push_received_sms(payload);
                             }
-                            self.revision.bump();
+                            for agent in &agents {
+                                agent.revision().bump();
+                            }
                         }
                         "call" => {
                             // Two different jobs share this frame. A ringing call
@@ -1121,13 +1188,22 @@ impl Control {
                             // there is no shared poll across networks - that push
                             // is the only thing that stops a second phone ringing
                             // after the first one answered or ended the call.
-                            if let Some(payload) = frame.get("payload") {
-                                self.push_ringing_call(payload);
-                                self.report_call_phase(payload);
+                            if let Some(payload) = frame.get("payload")
+                                && let Some(agent) = agents.first()
+                            {
+                                let control = control_for(agent);
+                                control.push_ringing_call(payload);
+                                control.report_call_phase(payload);
                             }
-                            self.revision.bump();
+                            for agent in &agents {
+                                agent.revision().bump();
+                            }
                         }
-                        _ => self.revision.bump(),
+                        _ => {
+                            for agent in &agents {
+                                agent.revision().bump();
+                            }
+                        }
                     }
                 });
                 if let Err(error) = fired {
@@ -1157,25 +1233,75 @@ impl Control {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|age| age.as_millis())
-            .unwrap_or(0);
-        let event = crate::relay_agent::SmsEvent {
-            delivery_id: format!("{line}-{stamp}"),
-            sender: peer.to_owned(),
-            content: content.to_owned(),
-            code: String::new(),
-            timestamp: iso_timestamp(stamp as u64),
-            received_at_ms: Some(stamp as u64),
-            // The card the message arrived on. The event names the line rather than
-            // the card, so the label is resolved from the line the same way the
-            // message list does it - the push and the list must name the same slot,
-            // or the phone files one message under two cards.
-            sim_slot: self.slot_label_for_line(&line),
-        };
+        let fallback_slot = self.slot_label_for_line(&line);
+        let client = Arc::clone(&self.client);
+        let agent = Arc::clone(&self.agent);
         let context = Arc::clone(context);
+        let peer = peer.to_owned();
+        let content = content.to_owned();
         std::thread::spawn(move || {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|age| age.as_millis())
+                .unwrap_or(0);
+            // Celmux announces a received SMS on two paths (the saved-message
+            // change and the notification with the body). Resolving the stored
+            // row here gives both paths the same delivery id, so the phone's and
+            // the relay's de-duplication collapse them into one notification.
+            let row = exposed_messages(&client, &agent)
+                .into_iter()
+                .find(|message| {
+                    message.get("direction").and_then(Value::as_str) == Some("incoming")
+                        && message.get("sender").and_then(Value::as_str) == Some(peer.as_str())
+                        && message.get("content").and_then(Value::as_str) == Some(content.as_str())
+                });
+            let event = if let Some(message) = row {
+                let text = |key: &str| {
+                    message
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                crate::relay_agent::SmsEvent {
+                    delivery_id: text("delivery_id"),
+                    sender: {
+                        let sender = text("sender");
+                        if sender.is_empty() {
+                            peer.clone()
+                        } else {
+                            sender
+                        }
+                    },
+                    content: text("content"),
+                    code: String::new(),
+                    timestamp: text("timestamp"),
+                    received_at_ms: message
+                        .get("received_at_ms")
+                        .and_then(Value::as_i64)
+                        .and_then(|value| u64::try_from(value).ok()),
+                    sim_slot: text("sim_slot"),
+                }
+            } else {
+                let line = if line.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    line
+                };
+                crate::relay_agent::SmsEvent {
+                    delivery_id: format!("{line}-{stamp}"),
+                    sender: peer,
+                    content,
+                    code: String::new(),
+                    timestamp: iso_timestamp(stamp as u64),
+                    received_at_ms: Some(stamp as u64),
+                    sim_slot: fallback_slot,
+                }
+            };
+            if event.delivery_id.is_empty() {
+                crate::log_warn!("celmux-plugin-airsim: 短信缺少 id，无法推送");
+                return;
+            }
             if context.agent.target().is_own() {
                 crate::relay_endpoint::deliver_sms_locally(&context, &event);
                 return;
@@ -1223,6 +1349,12 @@ impl Control {
         let Some(context) = self.relay_context.clone() else {
             return;
         };
+        // Own relay: the phones share this process's local call state and push
+        // path, so there is no remote relay to broadcast ownership to. Posting to
+        // our own loopback address is rejected by the HTTPS-only client anyway.
+        if context.agent.target().is_own() {
+            return;
+        }
         let call = {
             let Ok(push) = self.call_push.lock() else {
                 return;
@@ -1249,28 +1381,18 @@ impl Control {
         );
     }
 
-    fn report_call_phase(&self, payload: &Value) {
-        let call_id = payload.get("call_id").and_then(Value::as_str).unwrap_or("");
-        let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
-        if call_id.is_empty() || state.is_empty() {
-            return;
-        }
+    /// Tell an external relay that the pushed call moved to another phase.
+    ///
+    /// Used by the action handlers (`answer` -> `active`, `hangup`/`reject` ->
+    /// `ended`) because Celmux only announces the ringing moment to plugins; it
+    /// does not publish later state changes on its plugin event stream.
+    fn report_call_transition(&self, call_id: &str, phase: &str) {
         let Some(context) = self.relay_context.clone() else {
             return;
         };
-        // The phases the relay accepts, and the source it accepts them from.
-        // Mapping rather than forwarding: `rejected` and `missed` are this side's
-        // words for "the call is over", and the relay's set has only `ended`.
-        let phase = match state {
-            "ringing" => "ringing",
-            "active" => "active",
-            "rejected" | "missed" | "ended" => "ended",
-            "failed" => "failed",
-            _ => return,
-        };
-        // The UUID and generation belong to the call this gateway pushed. Read
-        // under the lock, and dropped if the call changed underneath: sending a
-        // stale UUID would tell the relay about a call nobody is looking at.
+        if context.agent.target().is_own() {
+            return;
+        }
         let call = {
             let Ok(push) = self.call_push.lock() else {
                 return;
@@ -1286,11 +1408,6 @@ impl Control {
                 ..Default::default()
             }
         };
-        // `ringing` was already carried by the VoIP push itself, so re-sending it
-        // as a state change would duplicate the same moment.
-        if phase == "ringing" {
-            return;
-        }
         if let Err(error) = context.agent.call_state(&call, phase, "agent", "") {
             crate::log_warn!(
                 "celmux-plugin-airsim: 通话状态事件发送失败 call_id={call_id} phase={phase}: {error}"
@@ -1301,6 +1418,30 @@ impl Control {
             "celmux-plugin-airsim: 通话状态已送往外接 relay call_id={call_id} phase={phase} relay={}",
             context.agent.target().base()
         );
+    }
+
+    fn report_call_phase(&self, payload: &Value) {
+        let call_id = payload.get("call_id").and_then(Value::as_str).unwrap_or("");
+        let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
+        if call_id.is_empty() || state.is_empty() {
+            return;
+        }
+        // The phases the relay accepts, and the source it accepts them from.
+        // Mapping rather than forwarding: `rejected` and `missed` are this side's
+        // words for "the call is over", and the relay's set has only `ended`.
+        let phase = match state {
+            "ringing" => "ringing",
+            "active" => "active",
+            "rejected" | "missed" | "ended" => "ended",
+            "failed" => "failed",
+            _ => return,
+        };
+        // `ringing` was already carried by the VoIP push itself, so re-sending it
+        // as a state change would duplicate the same moment.
+        if phase == "ringing" {
+            return;
+        }
+        self.report_call_transition(call_id, phase);
     }
 
     fn push_ringing_call(&self, payload: &Value) {
@@ -1431,25 +1572,20 @@ impl Control {
             self.push_announced_sms(&context, payload, &peer, &announced);
             return;
         }
-        // The line the message arrived on: Celmux names it, and a message belongs
-        // to one line.
-        let line = self.agent.lines().first().cloned().unwrap_or_default();
-        // Resolved before the thread because `self` is not available inside it, and
-        // the label needs the line's operator, which Celmux does not put on a
-        // message row.
-        let fallback_slot = self.slot_label_for_line(&line);
+        // The persisted-message path names only the peer; the row is looked up
+        // across every exposed line. Reading the first configured line missed
+        // expose-all installations and multi-line ones entirely. The app-shaped
+        // list is used here because it already carries the same delivery id,
+        // direction, receipt time and slot label the phone's own `/api/sms`
+        // answer uses.
+        let client = Arc::clone(&self.client);
+        let agent = Arc::clone(&self.agent);
         std::thread::spawn(move || {
-            let Ok(value) = context.client.messages(&line) else {
-                return;
-            };
-            let Some(message) = value
-                .get("messages")
-                .and_then(Value::as_array)
-                .and_then(|rows| {
-                    rows.iter().rev().find(|row| {
-                        row.get("direction").and_then(Value::as_str) == Some("incoming")
-                            && row.get("peer").and_then(Value::as_str) == Some(peer.as_str())
-                    })
+            let Some(message) = exposed_messages(&client, &agent)
+                .into_iter()
+                .find(|message| {
+                    message.get("direction").and_then(Value::as_str) == Some("incoming")
+                        && message.get("sender").and_then(Value::as_str) == Some(peer.as_str())
                 })
             else {
                 return;
@@ -1461,50 +1597,22 @@ impl Control {
                     .unwrap_or("")
                     .to_owned()
             };
-            // Celmux names a message `id`; `message_id` is the modem's per-line
-            // delivery key and is empty for an inbound message. A relay needs some
-            // stable id to deduplicate on - without one the phone shows the message
-            // twice - so the row's own id is used, qualified by the line so two
-            // lines cannot collide on the same number.
-            // `id` is a JSON number, so `text()` would read it as empty.
-            let row_id = message
-                .get("id")
-                .map(|value| match value {
-                    Value::Number(number) => number.to_string(),
-                    Value::String(text) => text.clone(),
-                    _ => String::new(),
-                })
-                .unwrap_or_default();
-            let delivery_id = if row_id.is_empty() {
-                text("message_id")
-            } else {
-                format!("{}-{row_id}", text("device_id"))
-            };
+            let delivery_id = text("delivery_id");
             if delivery_id.is_empty() {
                 crate::log_warn!("celmux-plugin-airsim: 短信缺少 id，无法推送");
                 return;
             }
             let event = crate::relay_agent::SmsEvent {
                 delivery_id,
-                // The sender, not `peer`: for an inbound message they are the same
-                // number, and `sender` is what the phone puts on the notification.
-                sender: {
-                    let sender = text("sender");
-                    if sender.is_empty() {
-                        text("peer")
-                    } else {
-                        sender
-                    }
-                },
+                sender: text("sender"),
                 content: text("content"),
                 code: String::new(),
                 timestamp: text("timestamp"),
-                received_at_ms: crate::control_api::received_at_ms(message)
+                received_at_ms: message
+                    .get("received_at_ms")
+                    .and_then(Value::as_i64)
                     .and_then(|value| u64::try_from(value).ok()),
-                // Which card carried it, named as the message list names it. The
-                // operator is not on a message row, so it comes from the line the
-                // message was filed against.
-                sim_slot: fallback_slot.clone(),
+                sim_slot: text("sim_slot"),
             };
             if context.agent.target().is_own() {
                 // Own relay: no socket. The message is delivered to the phone by
@@ -1616,43 +1724,7 @@ impl Control {
     /// each message's `sim_slot`, so the union is what it expects - not the
     /// messages of whichever line happens to be first.
     fn all_messages(&self) -> Vec<Value> {
-        // The operator's name per line, so a message can say which card carried
-        // it: Celmux files a message against the card and has no operator on the
-        // row, but the line it came from does.
-        let operators: std::collections::BTreeMap<String, String> = self
-            .client
-            .lines()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|line| (line.line_id, line.operator_name))
-            .collect();
-        let mut messages: Vec<Value> = self
-            .agent
-            .lines()
-            .iter()
-            .filter_map(|line_id| {
-                let operator = operators.get(line_id).map(String::as_str).unwrap_or("");
-                self.client
-                    .messages(line_id)
-                    .ok()
-                    .map(|value| super::control_api::sms_messages(&value, operator))
-            })
-            .flatten()
-            .collect();
-        // Newest first, which is the order the phone renders and the order
-        // Celmux uses. Sorting here rather than per line keeps two cards'
-        // messages interleaved by time instead of grouped by card.
-        messages.sort_by(|left, right| {
-            let key = |value: &Value| {
-                value
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            key(right).cmp(&key(left))
-        });
-        messages
+        exposed_messages(&self.client, &self.agent)
     }
 
     /// `GET /api/sim/identity`
@@ -1661,14 +1733,10 @@ impl Control {
         // list and falls back to `sim_slots` for the rest, so answering with the
         // first exposed line is the useful answer rather than none.
         let number = self
-            .client
-            .lines()
-            .ok()
-            .and_then(|lines| {
-                lines
-                    .into_iter()
-                    .find(|line| Some(&line.line_id) == self.agent.lines().first())
-            })
+            .exposed_lines()
+            .into_iter()
+            .find(|line| line.line_id == self.default_line_id())
+            .or_else(|| self.exposed_lines().into_iter().next())
             .map(|line| line.local_phone)
             .unwrap_or_default();
         Response::ok(super::control_api::sim_identity(&number))
@@ -1774,7 +1842,7 @@ impl Control {
             // A slot id carries the card after `#`, which a client may hand back
             // percent-encoded; both name the same line.
             .map(|value| value.replace("%23", "#"))
-            .unwrap_or_else(|| self.agent.lines().first().cloned().unwrap_or_default());
+            .unwrap_or_else(|| self.default_line_id());
         if !self.agent.exposes(&line_id) {
             crate::log_warn!(
                 "celmux-plugin-airsim: 拨号被拒 sim_account={:?} 已暴露={:?}",
@@ -1869,7 +1937,7 @@ impl Control {
         let line_id = {
             let requested = field(&["sim_account", "line_id"]);
             if requested.is_empty() {
-                self.agent.lines().first().cloned().unwrap_or_default()
+                self.default_line_id()
             } else {
                 // A slot id carries the card after `#`, and a client that built
                 // the value as part of a URL may hand it back percent-encoded.
@@ -2120,12 +2188,18 @@ impl Control {
                 // phone took has to move it or the screen keeps showing the
                 // state from before the tap.
                 self.revision.bump();
-                // Over a relay, the phones that did not act learn it here. Only an
-                // answer is an ownership change worth announcing: a hangup is
-                // already covered by the call's own ended state, and a reject
-                // leaves nobody owning it.
-                if action == "answer" {
-                    self.report_call_owner(&call_id);
+                // Over a relay, the phones that did not act learn it here. An
+                // answer is both an ownership change and the call becoming
+                // active; a hangup or reject ends it. Celmux itself only
+                // publishes the ringing moment to plugins, so these transitions
+                // have to be reported from the action that caused them.
+                match action {
+                    "answer" => {
+                        self.report_call_owner(&call_id);
+                        self.report_call_transition(&call_id, "active");
+                    }
+                    "hangup" | "reject" => self.report_call_transition(&call_id, "ended"),
+                    _ => {}
                 }
                 Response::ok(json!({"ok": true, "call_id": call_id}))
             }
@@ -2138,9 +2212,10 @@ impl Control {
                     && self
                         .client
                         .calls()
-                        .map_or(true, |value| self.active_call(&value).is_none())
+                        .is_ok_and(|value| self.active_call(&value).is_none())
                 {
                     self.revision.bump();
+                    self.report_call_transition(&call_id, "ended");
                     return Response::ok(json!({"ok": true, "already_ended": true}));
                 }
                 crate::log_warn!(
@@ -2197,14 +2272,63 @@ impl Control {
                 // phone's own screen showing the state from before the tap until
                 // something else changed. The v1 route did bump; both do now.
                 self.revision.bump();
-                if forwarded == "answer" {
-                    self.report_call_owner(call_id);
+                match forwarded {
+                    "answer" => {
+                        self.report_call_owner(call_id);
+                        self.report_call_transition(call_id, "active");
+                    }
+                    "hangup" | "reject" => self.report_call_transition(call_id, "ended"),
+                    _ => {}
                 }
                 Response::ok(json!({"ok": true}))
             }
-            Err(error) => Response::error(502, "Bad Gateway", "action_failed", &error.to_string()),
+            Err(error) => {
+                if forwarded == "hangup"
+                    && self
+                        .client
+                        .calls()
+                        .is_ok_and(|value| self.active_call(&value).is_none())
+                {
+                    self.revision.bump();
+                    self.report_call_transition(call_id, "ended");
+                    return Response::ok(json!({"ok": true, "already_ended": true}));
+                }
+                Response::error(502, "Bad Gateway", "action_failed", &error.to_string())
+            }
         }
     }
+}
+
+/// Every exposed line's messages, as the phone's model, newest first.
+///
+/// Shared by the request route and the event-driven pushes so all three name a
+/// message the same way: the push deduplication id has to match the one the
+/// phone will later fetch from `/api/sms`.
+fn exposed_messages(client: &Client, agent: &Agent) -> Vec<Value> {
+    let mut messages: Vec<Value> = client
+        .lines()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|line| agent.exposes(&line.line_id))
+        .filter_map(|line| {
+            client
+                .messages(&line.line_id)
+                .ok()
+                .map(|value| super::control_api::sms_messages(&value, &line.operator_name))
+        })
+        .flatten()
+        .collect();
+    messages.sort_by(|left, right| {
+        let key = |value: &Value| {
+            value
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        key(right).cmp(&key(left))
+    });
+    messages
 }
 
 /// An ISO 8601 timestamp, which is what the app decodes a message's date from.
@@ -2242,7 +2366,10 @@ mod tests {
             profile_name: profile.to_owned(),
             operator_name: operator.to_owned(),
             local_phone: "+100".to_owned(),
+            iccid: String::new(),
             voice_route: "vocall".to_owned(),
+            voice_route_reason: String::new(),
+            sms_route: "ims".to_owned(),
             online: true,
             n_standby,
         }
@@ -2574,6 +2701,7 @@ mod tests {
             &client,
             &TEST_PORTS,
             None,
+            Arc::new(std::sync::Mutex::new(CallPush::default())),
             signed_request_with("GET", "/v1/health", &[9_u8; 32]),
         );
         assert_eq!(wrong.status, 401, "签错密钥必须被拒绝");
@@ -2582,9 +2710,59 @@ mod tests {
             &client,
             &TEST_PORTS,
             None,
+            Arc::new(std::sync::Mutex::new(CallPush::default())),
             signed_request_with("GET", "/v1/health", &[7_u8; 32]),
         );
         assert_eq!(right.status, 200, "签对密钥应被接受");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An already-paired gateway must still answer the pairing routes: pairing a
+    /// second phone or re-pairing the first one happens while other phones stay
+    /// paired, and routing those paths only to unpaired agents made the pairing
+    /// window invisible on any gateway that had ever paired.
+    #[test]
+    fn a_paired_gateway_still_answers_pairing_info() {
+        let root = std::env::temp_dir().join("celmux-plugin-pairing-while-paired-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        let fleet = Arc::new(crate::agents::Fleet::new(&root));
+        fleet
+            .reconcile(vec![crate::agents::AgentConfig {
+                lines: vec!["读卡器1".to_owned()],
+                ..Default::default()
+            }])
+            .unwrap();
+        let agent = fleet.list().first().cloned().expect("agent");
+        agent.set_secret(vec![7_u8; 32]);
+        agent
+            .open_pairing(
+                std::time::Duration::from_secs(120),
+                "session-pair-again".to_owned(),
+            )
+            .unwrap();
+        let client = Arc::new(Client::new(
+            "http://127.0.0.1:1".to_owned(),
+            "unused".to_owned(),
+            "airsim".to_owned(),
+            None,
+        ));
+        let request = Request {
+            method: "GET".to_owned(),
+            path: "/pair/v1/info".to_owned(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        };
+        let response = self::handle_shared(
+            &fleet,
+            &client,
+            &TEST_PORTS,
+            None,
+            Arc::new(std::sync::Mutex::new(CallPush::default())),
+            request,
+        );
+        assert_eq!(response.status, 200, "已配对网关的配对窗口应可查询");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2929,6 +3107,22 @@ mod tests {
         );
         assert_eq!(active["number"], "+447464270820");
         assert_eq!(active["android_id"], "63");
+    }
+
+    /// An outgoing call in its alerting phase is dialing, not something the
+    /// phone can answer: `incoming` belongs to the incoming direction only.
+    #[test]
+    fn an_outgoing_ringing_call_is_reported_as_dialing() {
+        let payload = json!([{
+            "peer": "+447464270820",
+            "state": "ringing",
+            "direction": "outgoing",
+            "started_at": "2026-11-10T15:21:10Z",
+            "id": 68
+        }]);
+        let active = active_call_with(&payload, &|_| (None, None)).expect("通话应被识别");
+        assert_eq!(active["state"], "dialing");
+        assert_eq!(active["direction"], "outgoing");
     }
 
     /// `early` is the same moment as `ringing` from the callee's side.

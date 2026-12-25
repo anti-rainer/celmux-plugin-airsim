@@ -336,9 +336,10 @@ pub fn sms_message(row: &Value, operator_name: &str) -> Option<Value> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            row.get("id").map(|value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
+            row.get("id").and_then(|value| match value {
+                Value::String(text) if !text.is_empty() => Some(text.clone()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
             })
         })
         .unwrap_or_default();
@@ -414,7 +415,10 @@ mod tests {
             profile_name: profile.to_owned(),
             operator_name: operator.to_owned(),
             local_phone: String::new(),
+            iccid: String::new(),
             voice_route: "vocall".to_owned(),
+            voice_route_reason: String::new(),
+            sms_route: "ims".to_owned(),
             online: true,
             n_standby: !profile.is_empty(),
         }

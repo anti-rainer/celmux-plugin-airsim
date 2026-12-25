@@ -142,8 +142,12 @@ impl Verifier {
             return Err(AuthError::SignatureMismatch);
         };
         // Only remember a nonce after its signature checked out, otherwise an
-        // unauthenticated request could burn a legitimate client's nonce.
-        self.remember(nonce, now)?;
+        // unauthenticated request could burn a legitimate client's nonce. The
+        // entry has to outlive the request's own timestamp window too: a
+        // timestamp ahead of our clock stays valid for another window after
+        // `now`, and forgetting the nonce at `now + window` would let it be
+        // replayed during that tail.
+        self.remember(nonce, now, timestamp)?;
         Ok(device)
     }
 
@@ -179,14 +183,14 @@ impl Verifier {
         for (device, key) in &self.keys {
             let expected = sign(key, canonical.as_bytes());
             if expected.ct_eq(&supplied).unwrap_u8() == 1 {
-                self.remember(nonce, now)?;
+                self.remember(nonce, now, timestamp)?;
                 return Ok(device.clone());
             }
         }
         Err(AuthError::SignatureMismatch)
     }
 
-    fn remember(&self, nonce: &str, now: SystemTime) -> Result<(), AuthError> {
+    fn remember(&self, nonce: &str, now: SystemTime, timestamp: i64) -> Result<(), AuthError> {
         let mut seen = self.seen.lock().map_err(|_| AuthError::Replayed)?;
         // Anything older than the window would already fail the timestamp check,
         // so its nonce no longer needs remembering.
@@ -194,11 +198,21 @@ impl Verifier {
         if seen.contains_key(nonce) {
             return Err(AuthError::Replayed);
         }
-        seen.insert(
-            nonce.to_owned(),
-            now.checked_add(CLOCK_WINDOW)
-                .unwrap_or(now + Duration::from_secs(30)),
-        );
+        // A request whose timestamp is in the future is accepted until its own
+        // timestamp leaves the window, so the nonce has to live that long. A
+        // request in the past expires when its timestamp does.
+        let request_time = if timestamp >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::from_secs(timestamp as u64))
+                .unwrap_or(now)
+        } else {
+            now
+        };
+        let expires = request_time
+            .max(now)
+            .checked_add(CLOCK_WINDOW)
+            .unwrap_or(now + CLOCK_WINDOW);
+        seen.insert(nonce.to_owned(), expires);
         Ok(())
     }
 
@@ -258,33 +272,6 @@ pub fn canonical(method: &str, path: &str, body: &[u8], timestamp: i64, nonce: &
         timestamp,
         nonce
     )
-}
-
-/// Check one signature against a secret, for a caller that has the pieces
-/// separately rather than in headers.
-///
-/// The PCM handshake arrives as a line of text rather than as headers, so it
-/// cannot go through [`Verifier::verify`]; the MAC and the comparison are the
-/// same ones, which is what keeps one definition of a valid signature.
-pub fn signature_matches(
-    secret: &[u8],
-    method: &str,
-    path: &str,
-    body: &[u8],
-    timestamp: &str,
-    nonce: &str,
-    signature: &str,
-) -> bool {
-    let Ok(timestamp) = timestamp.parse::<i64>() else {
-        return false;
-    };
-    let canonical = canonical(method, path, body, timestamp, nonce);
-    let expected = sign(secret, canonical.as_bytes());
-    // Constant time, like the header path: a length leak here would let an
-    // attacker learn the MAC one byte at a time.
-    crate::config::base64_url_decode(signature)
-        .map(|supplied| expected.ct_eq(&supplied).unwrap_u8() == 1)
-        .unwrap_or(false)
 }
 
 fn sign(key: &[u8], message: &[u8]) -> Vec<u8> {
@@ -574,6 +561,28 @@ mod tests {
                 .is_ok(),
             "the legitimate client must still be able to use its nonce"
         );
+    }
+
+    /// A timestamp ahead of our clock still cannot be replayed after the first
+    /// window passes: its nonce has to live until the timestamp itself expires.
+    #[test]
+    fn a_future_timestamp_does_not_reopen_replay_after_one_window() {
+        let verifier = single(KEY);
+        let now = now();
+        let future = 1_800_000_000 + CLOCK_WINDOW.as_secs() as i64;
+        let signature = signed(&KEY, "GET", "/v1/health", b"", future, "n1");
+        let headers = headers(&signature, future, "n1");
+        assert!(
+            verifier
+                .verify("GET", "/v1/health", b"", &headers, now)
+                .is_ok()
+        );
+        // Still inside the timestamp window (skew 10s), but past now + window.
+        let later = now + Duration::from_secs(40);
+        assert!(matches!(
+            verifier.verify("GET", "/v1/health", b"", &headers, later),
+            Err(AuthError::Replayed)
+        ));
     }
 
     /// The health proof is what convinces the phone it reached the right agent.

@@ -15,6 +15,7 @@
 //! `h2` and its runtime are the price of the feature.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -46,7 +47,14 @@ pub fn post(
         .enable_all()
         .build()
         .map_err(|error| format!("无法创建运行时: {error}"))?;
-    runtime.block_on(post_async(host, path, headers, body))
+    runtime.block_on(async move {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            post_async(host, path, headers, body),
+        )
+        .await
+        .map_err(|_| "APNs 请求超时".to_owned())?
+    })
 }
 
 async fn post_async(
@@ -173,19 +181,23 @@ fn post_https_1(url: &str, payload: &[u8]) -> Result<String, String> {
         .build()
         .map_err(|error| format!("无法创建运行时: {error}"))?;
     runtime.block_on(async move {
-        let tls = Arc::new(tls_config()?);
-        let server_name =
-            ServerName::try_from(host.clone()).map_err(|error| format!("主机名无效: {error}"))?;
-        let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|error| format!("无法连接 relay: {error}"))?;
-        let _ = tcp.set_nodelay(true);
-        let stream = tokio_rustls::TlsConnector::from(tls)
-            .connect(server_name, tcp)
-            .await
-            .map_err(|error| format!("TLS 握手失败: {error}"))?;
-        let mut stream = stream;
-        exchange(&mut stream, authority, &path, payload).await
+        tokio::time::timeout(Duration::from_secs(20), async move {
+            let tls = Arc::new(tls_config()?);
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|error| format!("主机名无效: {error}"))?;
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .map_err(|error| format!("无法连接 relay: {error}"))?;
+            let _ = tcp.set_nodelay(true);
+            let stream = tokio_rustls::TlsConnector::from(tls)
+                .connect(server_name, tcp)
+                .await
+                .map_err(|error| format!("TLS 握手失败: {error}"))?;
+            let mut stream = stream;
+            exchange(&mut stream, authority, &path, payload).await
+        })
+        .await
+        .map_err(|_| "relay 请求超时".to_owned())?
     })
 }
 
@@ -252,10 +264,53 @@ fn reply_of(text: &str) -> Result<String, String> {
     if !(200..300).contains(&status) {
         return Err(format!("relay 拒绝事件: HTTP {status}"));
     }
-    Ok(text
+    let raw = text
         .split_once("\r\n\r\n")
         .map(|(_, body)| body.to_owned())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if header(text, "transfer-encoding")
+        .to_ascii_lowercase()
+        .contains("chunked")
+    {
+        Ok(decode_chunked(&raw))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Undo HTTP/1.1 chunked transfer coding.
+///
+/// A relay behind Cloudflare often answers `Transfer-Encoding: chunked` with no
+/// Content-Length. Leaving the chunk framing in the body makes the JSON parse
+/// fail, which on the command-pull path looks exactly like a relay with no
+/// commands.
+fn decode_chunked(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut position = 0_usize;
+    while position < bytes.len() {
+        let Some(offset) = bytes[position..]
+            .windows(2)
+            .position(|pair| pair == b"\r\n")
+        else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&bytes[position..position + offset]);
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_text, 16) else {
+            break;
+        };
+        position += offset + 2;
+        if size == 0 || position + size > bytes.len() {
+            break;
+        }
+        decoded.extend_from_slice(&bytes[position..position + size]);
+        position += size;
+        if bytes[position..].starts_with(b"\r\n") {
+            position += 2;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// One response header, lower-cased name, empty when it was not sent.
@@ -306,6 +361,14 @@ mod tests {
     /// Answer bytes as a relay would send them, terminated the way a
     /// `Connection: close` response is.
     const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example.com/v1/events/call\r\nContent-Length: 0\r\n\r\n";
+
+    /// A chunked relay answer must be decoded before JSON parsing.
+    #[test]
+    fn a_chunked_body_is_decoded_before_parsing() {
+        let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n3\r\n 1}\r\n0\r\n\r\n";
+        let body = super::reply_of(response).expect("2xx");
+        assert_eq!(body, "{\"a\": 1}");
+    }
 
     /// A redirect is refused, and the answer says which address the relay wanted
     /// to hand the request to - that address is what the operator has to

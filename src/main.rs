@@ -179,12 +179,33 @@ fn main() {
         plugin_version: relay::VERSION.to_owned(),
     });
     let host = local_address().unwrap_or_else(|| "0.0.0.0".to_owned());
+    // One ringing-call state machine per agent, shared by the event follower
+    // (which pushes a ring and records the UUID/generation) and the request
+    // handlers (which announce ownership when a phone answers). Building a fresh
+    // one per request meant the HTTP answer path always looked at an empty
+    // CallPush and never sent the ownership event.
+    let call_push = Arc::new(std::sync::Mutex::new(control::CallPush::default()));
+    let own_relay = relay_context.agent.target().is_own();
+    // External relay mode has no local listener but is still a cloud path: the
+    // heartbeat timer and command poller must run for it too. `relay_enabled` is
+    // the own-relay switch in the UI, so it cannot gate the external path.
+    let cloud_active = if own_relay {
+        config.relay_enabled
+    } else {
+        true
+    };
+    let cloud_context = if cloud_active {
+        Some(Arc::clone(&relay_context))
+    } else {
+        None
+    };
     let advertisements = start_agents(
         Arc::clone(&fleet),
         Arc::clone(&client),
         &host,
         &config,
-        Some(Arc::clone(&relay_context)),
+        cloud_context.clone(),
+        Arc::clone(&call_push),
     );
 
     // The settings listener is what Celmux's plugin centre relays to: it serves
@@ -193,7 +214,7 @@ fn main() {
     // page token, while the phone signs its requests - two different callers,
     // two different credentials, and one of them should never be reachable from
     // the same address the phone uses.
-    let listener = match std::net::TcpListener::bind(("0.0.0.0", config.port)) {
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", config.port)) {
         Ok(listener) => listener,
         Err(error) => {
             crate::log_warn!(
@@ -204,7 +225,7 @@ fn main() {
         }
     };
     crate::log_info!(
-        "celmux-plugin-airsim: 设置接口 http://{host}:{}",
+        "celmux-plugin-airsim: 设置接口 http://127.0.0.1:{}",
         config.port
     );
     let advertisements = Arc::new(std::sync::Mutex::new(advertisements));
@@ -219,41 +240,43 @@ fn main() {
     // listener here would accept registrations nobody uses and expose a port for
     // no reason. The two modes are exclusive in the running process, not just in
     // the settings form.
-    let own_relay = relay_context.agent.target().is_own();
-    if config.relay_enabled && own_relay {
-        relay_endpoint::spawn_heartbeat(Arc::clone(&relay_context));
-        start_relay_listener(
-            Arc::clone(&relay_context),
-            Arc::clone(&fleet),
-            config.relay_port,
-        );
-    } else if !config.relay_enabled {
+    if cloud_active {
+        // The heartbeat also drives the command poller and the agent-side event
+        // posting for an external relay; both must run in either mode.
+        relay_endpoint::spawn_heartbeat(Arc::clone(&relay_context), Arc::clone(&fleet));
+        if own_relay && config.relay_enabled {
+            start_relay_listener(
+                Arc::clone(&relay_context),
+                Arc::clone(&fleet),
+                config.relay_port,
+            );
+        } else {
+            crate::log_info!(
+                "celmux-plugin-airsim: 使用外部 Relay {}，本机不监听 {}",
+                config.relay_target,
+                config.relay_port
+            );
+        }
+    } else {
         crate::log_info!(
             "celmux-plugin-airsim: Relay 云端已关闭（relay_enabled=false），不监听 {}",
             config.relay_port
         );
-    } else {
-        crate::log_info!(
-            "celmux-plugin-airsim: 使用外部 Relay {}，本机不监听 {}",
-            config.relay_target,
-            config.relay_port
-        );
     }
+    let advertise = config.advertise;
     let handler = {
         let fleet = Arc::clone(&fleet);
         let client = Arc::clone(&client);
         let host = host.clone();
         let relay_context = Arc::clone(&relay_context);
+        let site = settings::Site {
+            host: host.clone(),
+            ports: settings_ports,
+            advertise,
+            advertisements: Arc::clone(&advertisements),
+        };
         Arc::new(move |request: http::Request| {
-            settings::handle(
-                &fleet,
-                &client,
-                &advertisements,
-                &host,
-                &settings_ports,
-                &relay_context,
-                request,
-            )
+            settings::handle(&fleet, &client, &site, &relay_context, request)
         }) as Arc<dyn Fn(http::Request) -> http::Response + Send + Sync>
     };
     http::serve(listener, handler);
@@ -292,6 +315,7 @@ fn start_agents(
     host: &str,
     config: &crate::config::Config,
     relay_context: Option<Arc<relay_endpoint::Context>>,
+    call_push: Arc<std::sync::Mutex<control::CallPush>>,
 ) -> BTreeMap<String, discovery::Advertisement> {
     let mut advertisements = BTreeMap::new();
     let agents = fleet.list();
@@ -328,27 +352,18 @@ fn start_agents(
         // Only when the cloud path is on: a push needs a listener to land on, and
         // an operator who turned the cloud path off has nothing to push to.
         relay_context.clone(),
+        Arc::clone(&call_push),
     );
     start_shared_pcm_listener(Arc::clone(&fleet), Arc::clone(&client), ports.pcm);
-    // Each line follows Celmux's event stream. Without this the phone's long
-    // poll only ever answers on its timeout, so an incoming call or a received
-    // message looks like it never arrived until something else asks.
-    for agent in &agents {
-        let control = crate::control::Control {
-            client: Arc::clone(&client),
-            agent: Arc::clone(agent),
-            revision: agent.revision(),
-            ports,
-            // The per-agent follower has no cloud path of its own: one shared
-            // control instance owns the event stream, so an incoming call is
-            // pushed once rather than once per line.
-            relay_context: None,
-            call_push: Arc::new(std::sync::Mutex::new(control::CallPush::default())),
-            acked_messages: agent.acked_messages(),
-            device: None,
-        };
-        Arc::new(control).follow_celmux();
-    }
+    // One follower for the whole process: it must exist before any agent does,
+    // and it follows whatever agent the assignment currently has.
+    control::Control::follow_events(
+        Arc::clone(&client),
+        Arc::clone(&fleet),
+        ports,
+        relay_context.clone(),
+        Arc::clone(&call_push),
+    );
     for agent in &agents {
         advertise_agent(agent, host, advertise, ports, &mut advertisements);
     }
@@ -363,6 +378,7 @@ fn start_shared_control_listener(
     host: &str,
     ports: crate::control::Ports,
     relay_context: Option<Arc<relay_endpoint::Context>>,
+    call_push: Arc<std::sync::Mutex<control::CallPush>>,
 ) {
     let port = ports.control;
     let listener = match std::net::TcpListener::bind(("0.0.0.0", port)) {
@@ -377,7 +393,14 @@ fn start_shared_control_listener(
         let fleet = Arc::clone(&fleet);
         let client = Arc::clone(&client);
         Arc::new(move |request: http::Request| {
-            control::handle_shared(&fleet, &client, &ports, relay_context.clone(), request)
+            control::handle_shared(
+                &fleet,
+                &client,
+                &ports,
+                relay_context.clone(),
+                Arc::clone(&call_push),
+                request,
+            )
         }) as Arc<dyn Fn(http::Request) -> http::Response + Send + Sync>
     };
     std::thread::spawn(move || http::serve(listener, handler));

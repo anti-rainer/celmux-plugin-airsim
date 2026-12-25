@@ -116,7 +116,18 @@ impl Context {
     }
 
     fn default_line(&self) -> String {
-        self.live().default_line
+        let configured = self.live().default_line;
+        if !configured.is_empty() {
+            return configured;
+        }
+        // A process that started before any line was assigned has no stored
+        // default. Falling back to the first line Celmux reports keeps cloud
+        // commands usable instead of dialing from an empty line label.
+        self.client
+            .lines()
+            .ok()
+            .and_then(|lines| lines.into_iter().next().map(|line| line.line_id))
+            .unwrap_or_default()
     }
 
     /// The push sender, or a stub that says why it cannot push.
@@ -278,7 +289,9 @@ fn push_status(context: &Context) -> Response {
         // would make the phone stop keeping its own connection open and wait for
         // pushes that never come.
         "call_push_ready": ready,
-        "message_push_ready": false,
+        // Message notifications use the same APNs key over the bare bundle topic;
+        // they are ready whenever the call push is.
+        "message_push_ready": ready,
         "environment": if context.pusher().host().contains("sandbox") { "sandbox" } else { "production" },
         "relay_url": "",
         "last_error": context.pusher().status().reason().unwrap_or_default(),
@@ -416,9 +429,13 @@ fn dispatch_pulled(context: &Arc<Context>, command: &Value) {
     let kind = text("type");
     let number = text("number");
     let message = text("message");
-    let line = match context.default_line().is_empty() {
-        true => text("sim_account"),
-        false => context.default_line().clone(),
+    // The phone names the card in `sim_account`; only when it omits it does the
+    // gateway fall back to its own default line.
+    let requested_line = text("sim_account").replace("%23", "#");
+    let line = if requested_line.trim().is_empty() {
+        context.default_line()
+    } else {
+        requested_line
     };
     let outcome = match kind.as_str() {
         "dial" => context.client.dial(&line, &number).map(|_| ()),
@@ -633,8 +650,7 @@ fn call_control(context: &Context, fleet: &Arc<Fleet>, path: &str, request: &Req
     let paired = fleet
         .list()
         .iter()
-        .filter_map(|agent| agent.paired_device_id())
-        .any(|id| id == device_id);
+        .any(|agent| agent.is_paired_device(device_id));
     if !paired {
         return Response::error(
             403,
@@ -663,7 +679,7 @@ fn call_control(context: &Context, fleet: &Arc<Fleet>, path: &str, request: &Req
     let verb = match action {
         "answer" => "answer",
         // A rejected incoming call and an ended one are the same act on the line.
-        "reject" | "end" => "hangup",
+        "reject" | "end" | "hangup" => "hangup",
         other => {
             return Response::error(
                 400,
@@ -825,9 +841,16 @@ pub fn push_incoming_call(
     // Own relay: the push happens here, with this process's key, without an event
     // becoming a socket. This is why no plaintext HTTP path exists.
     if context.agent.target().is_own() {
+        // `receive_call` authenticates this body against the device registered
+        // with this relay's own State, not against whatever credential the phone
+        // may have reported for some other relay at pairing time.
+        let (device_id, device_secret) = context.state.credentials().unwrap_or_else(|| {
+            let credentials = context.agent.credentials();
+            (credentials.device_id, credentials.device_secret)
+        });
         let body = json!({
-            "device_id": context.agent.credentials().device_id,
-            "device_secret": context.agent.credentials().device_secret,
+            "device_id": device_id,
+            "device_secret": device_secret,
             "call_id": call.call_id,
             "call_uuid": call.call_uuid,
             "call_secret": call.call_secret,
@@ -887,6 +910,26 @@ pub fn push_incoming_call(
     }
 }
 
+/// The heartbeat an agent reports, with the fields a relay's directory keeps.
+///
+/// `self_report()` only knows the fixed facts about the gateway; the agent's id,
+/// name, number and card list come from the live report. An external relay uses
+/// these to fill its directory, and omitting them left this agent named
+/// "legacy" with no number or slots there.
+fn heartbeat_report(context: &Arc<Context>, fleet: &Arc<Fleet>) -> Value {
+    let mut beat = crate::relay::self_report();
+    let info = report(context, fleet);
+    if let Some(object) = beat.as_object_mut() {
+        object.insert("agent_id".to_owned(), json!(info.id));
+        object.insert("device_name".to_owned(), json!(info.name));
+        object.insert("manufacturer".to_owned(), json!("Celmux"));
+        object.insert("model".to_owned(), json!("Celmux VoWiFi Gateway"));
+        object.insert("phone_number".to_owned(), json!(info.number));
+        object.insert("sim_slots".to_owned(), json!(info.sim_slots));
+    }
+    beat
+}
+
 /// `POST v1/events/heartbeat`
 ///
 /// The upstream agent sends this every 120 s and the phone counts an agent online
@@ -899,7 +942,7 @@ pub fn push_incoming_call(
 /// report in on its behalf. Without this timer the directory answers every request
 /// correctly and still says "心跳过期", because the last heartbeat was whenever the
 /// phone last happened to touch it - and the phone's self-test reads exactly that.
-pub fn spawn_heartbeat(context: Arc<Context>) {
+pub fn spawn_heartbeat(context: Arc<Context>, fleet: Arc<Fleet>) {
     // The command poller runs on its own thread: a pull that blocks for a relay's
     // timeout must not delay the heartbeat, which is what the phone reads to
     // decide whether this gateway is alive.
@@ -939,7 +982,7 @@ pub fn spawn_heartbeat(context: Arc<Context>) {
     }
     std::thread::spawn(move || {
         loop {
-            let report = crate::relay::self_report();
+            let report = heartbeat_report(&context, &fleet);
             // The same check a relay applies. Failing here would mean this side is
             // about to have every heartbeat rejected, which is worth knowing from
             // its own log rather than from the relay's.
@@ -992,8 +1035,7 @@ fn heartbeat_route(context: &Context, fleet: &Arc<Fleet>, request: &Request) -> 
     let paired = fleet
         .list()
         .iter()
-        .filter_map(|agent| agent.paired_device_id())
-        .any(|id| id == device_id);
+        .any(|agent| agent.is_paired_device(device_id));
     if !paired {
         return Response::error(
             403,
@@ -1024,8 +1066,7 @@ fn status(context: &Context, fleet: &Arc<Fleet>, request: &Request) -> Response 
     let paired = fleet
         .list()
         .iter()
-        .filter_map(|agent| agent.paired_device_id())
-        .any(|id| id == device_id);
+        .any(|agent| agent.is_paired_device(device_id));
     if !paired {
         if !authenticated(context, &body) {
             return Response::error(401, "Unauthorized", "unauthorized", "device 凭据无效");
@@ -1079,8 +1120,7 @@ fn enqueue(context: &Context, fleet: &Arc<Fleet>, request: &Request) -> Response
     let paired = fleet
         .list()
         .iter()
-        .filter_map(|agent| agent.paired_device_id())
-        .any(|id| id == device_id);
+        .any(|agent| agent.is_paired_device(device_id));
     if !paired {
         crate::log_warn!(
             "celmux-plugin-airsim: Relay 拒绝命令：device_id={device_id} 不是已配对的手机"
@@ -1180,7 +1220,22 @@ fn result(context: &Context, request: &Request) -> Response {
         "command_id": command.command_id,
         "status": command.status,
         "result": if command.status == "completed" {
-            json!({"dialing": command.kind == "dial", "sent": command.kind == "send_sms"})
+            // Upstream agents put which effect happened in `result`; the phone
+            // requires `dialing: true` for a dial and `sent: true` for both SMS
+            // and DTMF (DTMF has nothing else to report).
+            match command.kind.as_str() {
+                "dial" => json!({
+                    "dialing": true,
+                    "number": command.number,
+                    "android_confirmed": true,
+                }),
+                "send_sms" => json!({"sent": true, "segments": 1}),
+                "dtmf" => json!({"sent": true}),
+                "answer" => json!({"answered": true}),
+                "reject" => json!({"rejected": true}),
+                "hangup" | "end" => json!({"hung_up": true}),
+                _ => json!({}),
+            }
         } else {
             Value::Null
         },
@@ -1304,37 +1359,33 @@ fn report(context: &Context, fleet: &Arc<Fleet>) -> AgentReport {
     // The number comes from the line the agent carries, which only Celmux knows.
     // An unreachable Celmux leaves it empty rather than failing the directory: a
     // phone that cannot see its device number is better off than one that cannot
-    // see the device at all.
-    let number = context
+    // see the device at all. Expose-all agents have no stored line list, so the
+    // first exposed line with a number is used instead of none.
+    let exposed: Vec<crate::celmux::Line> = context
         .client
         .lines()
-        .ok()
-        .and_then(|lines| {
-            lines.into_iter().find(|line| {
-                agent.as_ref().is_some_and(|a| {
-                    a.lines()
-                        .first()
-                        .is_some_and(|first| *first == line.line_id)
-                })
-            })
-        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|line| agent.as_ref().is_some_and(|a| a.exposes(&line.line_id)))
+        .collect();
+    let preferred = agent.as_ref().and_then(|agent| {
+        agent
+            .lines()
+            .into_iter()
+            .next()
+            .and_then(|first| exposed.iter().find(|line| line.line_id == first).cloned())
+    });
+    let number = preferred
+        .into_iter()
+        .chain(exposed.iter().cloned())
         .map(|line| line.local_phone)
+        .find(|number| !number.trim().is_empty())
         .unwrap_or_default();
     // The same slot list the direct control plane reports, from the same function.
     // Two producers of `sim_slots` would drift, and the phone reads whichever
     // connection it happens to be on: a card missing from one path and present in
     // the other is how a call gets placed on the wrong subscription.
-    let sim_slots = context
-        .client
-        .lines()
-        .map(|lines| {
-            lines
-                .iter()
-                .filter(|line| agent.as_ref().is_some_and(|a| a.exposes(&line.line_id)))
-                .map(crate::control_api::sim_slot)
-                .collect()
-        })
-        .unwrap_or_default();
+    let sim_slots = exposed.iter().map(crate::control_api::sim_slot).collect();
     AgentReport {
         id: context.agent_id().clone(),
         name,

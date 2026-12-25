@@ -39,7 +39,6 @@ impl Advertisement {
         pcm_port: u16,
     ) -> Result<Self, String> {
         let daemon = ServiceDaemon::new().map_err(|error| format!("mDNS 启动失败: {error}"))?;
-        let instance = format!("{agent_id}.{SERVICE_TYPE}");
         let control = control_port.to_string();
         let pcm = pcm_port.to_string();
         // The same TXT record the reference agent publishes. Every field is read
@@ -69,6 +68,7 @@ impl Advertisement {
         )
         .map_err(|error| format!("Bonjour 服务定义失败: {error}"))?
         .enable_addr_auto();
+        let instance = service.get_fullname().to_owned();
         daemon
             .register(service)
             .map_err(|error| format!("Bonjour 注册失败: {error}"))?;
@@ -98,7 +98,6 @@ impl Advertisement {
             ("key", key.as_str()),
             ("expires", expires.as_str()),
         ];
-        let instance = format!("{agent_id}-pair.{PAIRING_SERVICE_TYPE}");
         let service = ServiceInfo::new(
             PAIRING_SERVICE_TYPE,
             &format!("{agent_id}-pair"),
@@ -109,10 +108,24 @@ impl Advertisement {
         )
         .map_err(|error| format!("配对广播定义失败: {error}"))?
         .enable_addr_auto();
+        let fullname = service.get_fullname().to_owned();
+        // A new pairing window replaces the previous advertisement; leaving the
+        // old record registered makes the phone see two windows at once.
+        let prefix = format!("{agent_id}-pair.");
+        for existing in self
+            .instances
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let _ = self.daemon.unregister(&existing);
+        }
+        self.instances.retain(|name| !name.starts_with(&prefix));
         self.daemon
             .register(service)
             .map_err(|error| format!("配对广播注册失败: {error}"))?;
-        self.instances.push(instance);
+        self.instances.push(fullname);
         Ok(())
     }
 

@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 /// that answers with any other service name is treated as the wrong server.
 pub const SERVICE: &str = "airsim-push-relay";
 /// The relay contract this implements.
-pub const VERSION: &str = "celmux-1.0.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long a heartbeat keeps an agent counted as online.
 ///
 /// The phone's self-test reports "心跳过期" past this window, and the upstream
@@ -668,6 +668,11 @@ impl State {
             .get("cellular_state")
             .cloned()
             .unwrap_or_else(|| json!(if online { "registered" } else { "unknown" }));
+        // The battery reading has to carry `{percent, charging, observed_at_ms}`
+        // in the shape the phone's `batteryStatus` accepts; a reading whose
+        // timestamp is older than five minutes is dropped whole. A mains-powered
+        // gateway reports full and charging, with a fresh observation time.
+        let battery = battery_now();
         json!({
             "cloud_online": online,
             "agent_version": agent.version,
@@ -682,6 +687,7 @@ impl State {
                 .cloned()
                 .unwrap_or_else(|| json!("not_required")),
             "signal_dbm": heartbeat.get("signal_dbm").cloned(),
+            "battery": battery.clone(),
             "active_agent_id": agent.id,
             "capabilities": {"agent_command_routing": 1},
             "agents": [{
@@ -694,7 +700,7 @@ impl State {
                 "agent_version": agent.version,
                 "cloud_online": online,
                 "command_routing_version": 1,
-                "battery": {"level": Value::Null, "charging": Value::Null},
+                "battery": battery,
                 // Which cards this agent can use. The phone picks one for a cloud
                 // dial or SMS from this list, so a directory entry without it can be
                 // reached but not used to place a call.
@@ -705,6 +711,18 @@ impl State {
             "heartbeat_age_seconds": silence,
         })
     }
+}
+
+/// A fresh battery reading in the shape the phone decodes.
+fn battery_now() -> Value {
+    json!({
+        "percent": 100,
+        "charging": true,
+        "observed_at_ms": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as f64)
+            .unwrap_or(0.0),
+    })
 }
 
 /// What this agent says about itself in its own heartbeat.
@@ -729,7 +747,7 @@ pub fn self_report() -> Value {
         // Nullable readings this gateway does not measure. Present and null
         // rather than absent, so a relay's schema sees the field it expects.
         "signal_dbm": Value::Null,
-        "battery": {"level": Value::Null, "charging": Value::Null},
+        "battery": battery_now(),
     })
 }
 
@@ -853,6 +871,24 @@ mod tests {
         assert_eq!(after["cellular_state"], json!("registered"));
         // The routing version the phone reads comes from capabilities.
         assert_eq!(after["capabilities"]["agent_command_routing"], json!(1));
+    }
+
+    /// The directory's battery reading must be the shape `batteryStatus` accepts:
+    /// an old `{level, charging}` object is dropped whole by the relay and phone.
+    #[test]
+    fn the_directory_reports_a_battery_reading_the_phone_can_decode() {
+        let state = State::default();
+        let status = state.status(&report());
+        for battery in [&status["battery"], &status["agents"][0]["battery"]] {
+            let percent = battery["percent"].as_u64().expect("percent");
+            assert!(percent <= 100);
+            assert!(battery["charging"].is_boolean());
+            let observed = battery["observed_at_ms"].as_f64().expect("observed_at_ms");
+            assert!(observed > 0.0);
+        }
+        let heartbeat = self_report();
+        assert!(heartbeat["battery"]["percent"].is_number());
+        assert!(heartbeat["battery"]["observed_at_ms"].is_number());
     }
 
     /// A command is accepted, then carries whatever outcome it ended with.

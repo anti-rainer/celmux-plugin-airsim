@@ -53,16 +53,28 @@ impl Target {
     /// safe reading of an unrecognised value is the one whose key is here.
     pub fn from_mode(mode: &str, configured: &str, own_port: u16) -> Self {
         let trimmed = configured.trim().trim_end_matches('/');
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "external" if !trimmed.is_empty() => Self::External {
+        let mode = mode.trim().to_ascii_lowercase();
+        let external = match mode.as_str() {
+            "external" => true,
+            "own" => false,
+            // An installation configured before `relay_mode` existed has an
+            // address but no mode. Treat the address as external rather than
+            // silently switching it to the local relay.
+            "" => !trimmed.is_empty(),
+            // A mode this build does not know keeps events local, whose key is
+            // the one present here.
+            _ => false,
+        };
+        if external && !trimmed.is_empty() {
+            Self::External {
                 base: trimmed.to_owned(),
-            },
-            "external" => Self::Own { port: own_port },
-            _ => Self::Own { port: own_port },
+            }
+        } else {
+            Self::Own { port: own_port }
         }
     }
 
-    /// The base address an event is posted to.
+    /// The address an event is posted to.
     pub fn base(&self) -> String {
         match self {
             Self::Own { port } => format!("http://127.0.0.1:{port}"),
@@ -421,6 +433,15 @@ pub struct SmsEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address with no mode predates the mode field and means an external
+    /// relay; treating it as local would move events to a port nobody reads.
+    #[test]
+    fn an_address_without_a_mode_is_external() {
+        let target = Target::from_mode("", "https://relay.example/", 43770);
+        assert_eq!(target.base(), "https://relay.example");
+        assert!(!target.is_own());
+    }
 
     /// The timestamp the relay parses has to be a real ISO 8601 instant.
     ///

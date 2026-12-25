@@ -295,21 +295,27 @@ fn bridge(
     };
     crate::log_info!("celmux-plugin-airsim: PCM 音频已对接通话 {call_id}");
     let phone_reader = stream.try_clone()?;
-    // Either direction ending ends the bridge. Joining both would leave the other
-    // blocked on a read that has nothing left to read, so the socket is shut down
-    // once the first one returns - which is what makes the phone's own hang-up
-    // and Celmux's end of the call both take effect immediately.
-    let phone_writer = stream.try_clone()?;
-    let upstream_shutdown = upstream_reader.try_clone();
+    let phone_upload_shutdown = stream.try_clone()?;
+    let phone_download_shutdown = stream.try_clone()?;
+    // Either direction ending ends the bridge. Each side has to shut down both
+    // sockets, not only its own: shutting just the phone's socket leaves the
+    // Celmux->phone thread blocked in a read on a call that is already over, and
+    // that leaked thread keeps the audio wire bound until Celmux closes it.
+    let upstream_download_shutdown = upstream_reader.try_clone();
+    let upstream_upload_shutdown = upstream_reader.try_clone();
     // Phone -> Celmux.
     let upload = std::thread::spawn(move || {
         copy_frames(phone_reader, upstream_writer);
-        let _ = phone_writer.shutdown(std::net::Shutdown::Both);
+        let _ = phone_upload_shutdown.shutdown(std::net::Shutdown::Both);
+        if let Ok(handle) = upstream_upload_shutdown {
+            let _ = handle.shutdown(std::net::Shutdown::Both);
+        }
     });
     // Celmux -> phone.
     let download = std::thread::spawn(move || {
         copy_frames(upstream_reader, stream);
-        if let Ok(handle) = upstream_shutdown {
+        let _ = phone_download_shutdown.shutdown(std::net::Shutdown::Both);
+        if let Ok(handle) = upstream_download_shutdown {
             let _ = handle.shutdown(std::net::Shutdown::Both);
         }
     });
@@ -369,9 +375,16 @@ fn connect_wire(
     let address = client.audio_wire_address()?;
     let plugin_id = client.plugin_id();
     let token = client.token();
-    // Every line this agent exposes, tried in order: which of them is on a call
-    // is Celmux's answer to give, not this side's to assume.
-    let lines = agent.lines();
+    // Every line this agent exposes right now, tried in order. A static list is
+    // empty when the operator exposes all lines dynamically, so reading the
+    // Celmux list and filtering by `exposes` is what keeps that mode working.
+    let lines: Vec<String> = client
+        .lines()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|line| agent.exposes(&line.line_id))
+        .map(|line| line.line_id)
+        .collect();
     if lines.is_empty() {
         return Err("插件没有配置任何线路".to_owned());
     }
@@ -439,7 +452,6 @@ fn parse_handshake(
     now: std::time::SystemTime,
 ) -> Option<Handshake> {
     if let Some(rest) = hello.strip_prefix(CLIENT_HELLO_PREFIX) {
-        let secret = agent.secret()?;
         let mut parts = rest.split(' ');
         let (Some(timestamp), Some(nonce), Some(signature)) =
             (parts.next(), parts.next(), parts.next())
@@ -449,10 +461,11 @@ fn parse_handshake(
         if parts.next().is_some() {
             return None;
         }
-        return crate::auth::signature_matches(
-            &secret, "PCM", "/v1/pcm", b"", timestamp, nonce, signature,
-        )
-        .then_some(Handshake::Legacy);
+        let verifier = agent.verifier()?;
+        verifier
+            .verify_pcm("/v1/pcm", b"", timestamp, nonce, signature, now)
+            .ok()?;
+        return Some(Handshake::Legacy);
     }
     let rest = hello.strip_prefix(CLIENT_CALL_HELLO_PREFIX)?;
     let fields: Vec<&str> = rest.split(' ').collect();
@@ -519,7 +532,11 @@ mod handshake_tests {
     #[test]
     fn a_signed_handshake_is_accepted() {
         let secret = vec![7_u8; 32];
-        let line = handshake(&secret, 1_800_000_000, "nonce-pcm");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let line = handshake(&secret, timestamp, "nonce-pcm");
         assert!(verify_handshake(&agent(Some(secret)), &line));
     }
 
@@ -527,7 +544,11 @@ mod handshake_tests {
     #[test]
     fn a_tampered_handshake_is_refused() {
         let secret = vec![7_u8; 32];
-        let line = handshake(&[9_u8; 32], 1_800_000_000, "nonce-pcm");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let line = handshake(&[9_u8; 32], timestamp, "nonce-pcm");
         assert!(!verify_handshake(&agent(Some(secret)), &line));
     }
 
@@ -583,6 +604,21 @@ mod handshake_tests {
             parse_handshake(&agent, &tampered, std::time::SystemTime::now()).is_none(),
             "改动的绑定不能通过签名"
         );
+    }
+
+    /// Every paired phone signs its own PCM handshake: with several phones on
+    /// one gateway, checking only the first key refused all the others' audio.
+    #[test]
+    fn a_second_phones_handshake_is_accepted() {
+        let agent = agent(None);
+        agent.set_secret_for("phone-a", vec![7_u8; 32]);
+        agent.set_secret_for("phone-b", vec![9_u8; 32]);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let line = handshake(&[9_u8; 32], timestamp, "nonce-phone-b");
+        assert!(parse_handshake(&agent, &line, std::time::SystemTime::now()).is_some());
     }
 
     /// Anything that is not the handshake is not AirSIM.

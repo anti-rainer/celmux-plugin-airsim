@@ -247,13 +247,11 @@ impl Agent {
     }
 
     /// Forget the persisted secret, so the next restart does not read it back.
-    pub fn forget_secret(&self) {
+    pub fn forget_secret(&self) -> Result<(), String> {
         let Some(store) = self.store.as_ref() else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = store.forget(&self.id()) {
-            crate::log_warn!("celmux-plugin-airsim: 无法清除配对密钥: {error}");
-        }
+        store.forget(&self.id())
     }
 
     /// Persist the current secret. Called by pairing, after it sets one.
@@ -397,11 +395,10 @@ impl Agent {
 
     /// Any one key, for the paths that need a single secret to sign with.
     ///
-    /// The proofs this agent returns (health, route, operation) are checked by a
-    /// particular phone against its own key, so which entry is used matters only
-    /// to that check - `secret_for` is the precise form. This exists for the
-    /// callers that have no device in hand and only need "a key this agent
-    /// holds".
+    /// Test-only now that request verification tries every paired key: the
+    /// production paths use `verifier()` so a second phone's requests keep
+    /// working.
+    #[cfg(test)]
     pub fn secret(&self) -> Option<Vec<u8>> {
         self.secrets
             .lock()
@@ -479,6 +476,24 @@ impl Agent {
             .filter(|id| !id.is_empty())
     }
 
+    /// Whether this phone's key is paired with the agent.
+    ///
+    /// A gateway can be paired with several phones at once, so a relay request
+    /// naming an earlier phone must not be refused just because another paired
+    /// later. The relay credential is a single slot and is only a fallback for
+    /// an agent whose keys were restored without that record.
+    pub fn is_paired_device(&self, device_id: &str) -> bool {
+        if device_id.is_empty() {
+            return false;
+        }
+        if let Ok(secrets) = self.secrets.lock()
+            && !secrets.is_empty()
+        {
+            return secrets.contains_key(device_id);
+        }
+        self.paired_device_id().as_deref() == Some(device_id)
+    }
+
     /// The verifier for every key this agent holds, built on first use and
     /// rebuilt whenever the key set changes.
     ///
@@ -523,6 +538,9 @@ impl Agent {
         if let Ok(mut clients) = self.clients.lock() {
             clients.clear();
         }
+        if let Ok(mut relay) = self.relay_credentials.lock() {
+            *relay = None;
+        }
     }
 
     /// Forget one phone's key, leaving the others paired.
@@ -540,6 +558,13 @@ impl Agent {
             if let Some(newest) = clients.first_mut() {
                 newest.active = true;
             }
+        }
+        if let Ok(mut relay) = self.relay_credentials.lock()
+            && relay
+                .as_ref()
+                .is_some_and(|credentials| credentials.device_id == device)
+        {
+            *relay = None;
         }
     }
 
@@ -1260,5 +1285,28 @@ mod tests {
             id: "celmux".to_owned(),
         });
         assert!(!again, "相同配置不应报告为改变");
+    }
+
+    /// Every paired phone is a paired phone, not only the one that paired last.
+    ///
+    /// The relay credential names one device, so a second pairing used to make
+    /// the first phone's heartbeat, status and call commands answer 403.
+    #[test]
+    fn every_paired_device_is_recognised_not_only_the_newest() {
+        let agent = Agent::new(AgentConfig::default(), None);
+        agent.pair_device("phone-a", vec![1_u8; 32]).unwrap();
+        agent.pair_device("phone-b", vec![2_u8; 32]).unwrap();
+        agent.set_relay_credentials(
+            "phone-b".to_owned(),
+            "relay-secret".to_owned(),
+            String::new(),
+        );
+        assert!(agent.is_paired_device("phone-a"));
+        assert!(agent.is_paired_device("phone-b"));
+        assert!(!agent.is_paired_device("stranger"));
+
+        agent.clear_secret_for("phone-a");
+        assert!(!agent.is_paired_device("phone-a"));
+        assert!(agent.is_paired_device("phone-b"));
     }
 }

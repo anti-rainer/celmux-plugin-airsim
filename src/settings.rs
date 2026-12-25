@@ -161,27 +161,33 @@ fn configs_from_document(
     }]
 }
 
+/// Where this plugin's own surface lives: the address and ports a phone can
+/// reach, and the Bonjour registrations kept for the lines it serves.
+pub struct Site {
+    pub host: String,
+    pub ports: crate::control::Ports,
+    pub advertise: bool,
+    pub advertisements:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<String, crate::discovery::Advertisement>>>,
+}
+
 /// Route one request on the settings listener.
 pub fn handle(
     fleet: &Arc<Fleet>,
     client: &Arc<Client>,
-    advertisements: &Arc<
-        std::sync::Mutex<std::collections::BTreeMap<String, crate::discovery::Advertisement>>,
-    >,
-    host: &str,
-    ports: &crate::control::Ports,
+    site: &Site,
     relay: &Arc<crate::relay_endpoint::Context>,
     request: Request,
 ) -> Response {
     let relay_state = &relay.state;
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/api/status") => status(fleet, client, host, ports, relay_state),
-        ("POST", "/api/pair") => open_pairing(fleet, advertisements, &request),
+        ("GET", "/api/status") => status(fleet, client, &site.host, &site.ports, relay_state),
+        ("POST", "/api/pair") => open_pairing(fleet, &site.advertisements, &request),
         ("POST", "/api/unpair") => unpair(fleet, &request),
         ("GET", "/api/lines") => lines(fleet, client),
         ("GET", "/api/logs") => logs(&request),
         ("GET", "/api/config") => config_read(fleet, client),
-        ("POST", "/api/config") => config_write(fleet, client, relay, &request),
+        ("POST", "/api/config") => config_write(fleet, client, relay, site, &request),
         ("GET", "/api/relay/devices") => relay_devices(relay_state),
         ("GET", "/api/info") => info_page(),
         _ => Response::error(404, "Not Found", "not_found", "接口不存在"),
@@ -277,12 +283,10 @@ fn totals(fleet: &Arc<Fleet>, client: &Arc<Client>) -> Value {
         let Ok(value) = client.messages(&line.line_id) else {
             continue;
         };
-        for message in value
-            .get("messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        // Celmux answers a bare array with numeric `type`, not an app-shaped
+        // object with `direction`; parsing through the same projection the phone
+        // reads is what makes these counters anything other than zero.
+        for message in super::control_api::sms_messages(&value, "") {
             match message.get("direction").and_then(Value::as_str) {
                 Some("outgoing") => sent += 1,
                 Some("incoming") => received += 1,
@@ -291,11 +295,14 @@ fn totals(fleet: &Arc<Fleet>, client: &Arc<Client>) -> Value {
         }
     }
     let calls = client.calls().unwrap_or(Value::Null);
-    let rows: Vec<&Value> = calls
-        .get("calls")
-        .and_then(Value::as_array)
-        .map(|rows| rows.iter().collect())
-        .unwrap_or_default();
+    let rows: Vec<Value> = match &calls {
+        Value::Array(rows) => rows.clone(),
+        other => other
+            .get("calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    };
     let outgoing_calls = rows
         .iter()
         .filter(|row| row.get("direction").and_then(Value::as_str) == Some("outgoing"))
@@ -460,14 +467,15 @@ fn unpair(fleet: &Arc<Fleet>, request: &Request) -> Response {
     // Also from disk: clearing only memory would leave the old secret to be
     // read back at the next restart, and an "unpaired" agent would start
     // accepting requests from the phone it was just detached from. A per-device
-    // removal rewrites the whole file without that phone's line.
-    agent.forget_secret();
-    if agent.paired()
-        && let Err(error) = agent.persist_secret()
-    {
-        // The key is already gone from memory, so the phone stops working now;
-        // what failed is the restart. Saying so is the difference between "the
-        // operator removed it" and "it comes back tomorrow".
+    // removal rewrites the whole file without that phone's line. A failure is
+    // reported rather than hidden, because the key would otherwise come back on
+    // the next restart after the screen said it was gone.
+    let persisted = if agent.paired() {
+        agent.persist_secret()
+    } else {
+        agent.forget_secret()
+    };
+    if let Err(error) = persisted {
         crate::log_warn!("celmux-plugin-airsim: 解除配对未能写盘: {error}");
         return Response::error(
             500,
@@ -542,10 +550,13 @@ fn lines(fleet: &Arc<Fleet>, client: &Arc<Client>) -> Response {
                 "n_standby": line.n_standby,
                 "online": line.online,
                 "profile_name": line.profile_name,
-                // The route this line's voice takes: the module's own VoLTE,
-                // this host's VoWiFi, or an N-standby Profile's VoWiFi.
-                "voice_route": module.map(|device| device.voice_route.clone()).unwrap_or_default(),
-                "voice_route_reason": module.map(|device| device.voice_route_reason.clone()).unwrap_or_default(),
+                // The line's own route, not the module's: under N-standby each
+                // Profile carries its own route and the module's bare route
+                // reads unavailable. The module fields stay for module-level
+                // diagnostics (running, network, IMS).
+                "voice_route": line.voice_route.clone(),
+                "voice_route_reason": line.voice_route_reason.clone(),
+                "sms_route": line.sms_route.clone(),
                 "vowifi_active": module.map(|device| device.vowifi_active).unwrap_or(false),
                 "n_standby_active": module.map(|device| device.vowifi_n_standby_active).unwrap_or(false),
                 "registration": module
@@ -562,10 +573,14 @@ fn lines(fleet: &Arc<Fleet>, client: &Arc<Client>) -> Response {
                 "signal_dbm": module
                     .and_then(|device| device.modem.as_ref())
                     .and_then(|modem| modem.signal_dbm),
-                "iccid": module
-                    .and_then(|device| device.modem.as_ref())
-                    .and_then(|modem| modem.iccid.clone())
-                    .unwrap_or_default(),
+                "iccid": if line.iccid.is_empty() {
+                    module
+                        .and_then(|device| device.modem.as_ref())
+                        .and_then(|modem| modem.iccid.clone())
+                        .unwrap_or_default()
+                } else {
+                    line.iccid.clone()
+                },
                 "imsi": module
                     .and_then(|device| device.modem.as_ref())
                     .and_then(|modem| modem.imsi.clone())
@@ -699,6 +714,15 @@ fn config_read(fleet: &Arc<Fleet>, client: &Arc<Client>) -> Response {
             .to_owned(),
         ),
     );
+    // The settings page only needs to know a secret is present; it must never
+    // receive the secret itself through the page's origin.
+    for key in ["apns_p8", "relay_device_secret"] {
+        if let Some(value) = config.get_mut(key)
+            && !value.as_str().unwrap_or("").trim().is_empty()
+        {
+            *value = Value::String(MASKED_SECRET.to_owned());
+        }
+    }
     Response::ok(json!({ "ok": true, "config": config }))
 }
 
@@ -716,6 +740,7 @@ fn config_write(
     fleet: &Arc<Fleet>,
     client: &Arc<Client>,
     relay: &Arc<crate::relay_endpoint::Context>,
+    site: &Site,
     request: &Request,
 ) -> Response {
     let payload: Value = match serde_json::from_slice(&request.body) {
@@ -815,7 +840,60 @@ fn config_write(
         // Persisted, so the fleet can be told. One call adds, updates and
         // removes: the first line on a fresh installation builds the agent, and
         // removing the last one takes it away.
+        let before: Vec<String> = fleet.list().iter().map(|agent| agent.id()).collect();
         let changed = fleet.apply_configs(configs_from_document(&document, &identity));
+        // A line added on this page gets the same Bonjour service it would
+        // have had from a restart, and a removed line stops advertising.
+        let after = fleet.list();
+        if let Ok(mut ads) = site.advertisements.lock() {
+            ads.retain(|id, _| after.iter().any(|agent| agent.id() == *id));
+            if site.advertise {
+                for agent in &after {
+                    if before.contains(&agent.id()) || ads.contains_key(&agent.id()) {
+                        continue;
+                    }
+                    match crate::discovery::Advertisement::register(
+                        &crate::control::line_display_name(agent),
+                        &agent.id(),
+                        &site.host,
+                        site.ports.control,
+                        site.ports.pcm,
+                    ) {
+                        Ok(advertisement) => {
+                            crate::log_info!(
+                                "celmux-plugin-airsim: 已广播 {}",
+                                advertisement.primary().unwrap_or("")
+                            );
+                            ads.insert(agent.id(), advertisement);
+                        }
+                        Err(error) => {
+                            crate::log_info!(
+                                "celmux-plugin-airsim: {error}（仍可手动填写地址连接）"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        // Keep the relay's default line in step with the assignment: a process
+        // that started with no lines would otherwise keep an empty default and
+        // every cloud command without an explicit sim_account would have no line
+        // to run on.
+        if let Ok(mut live) = relay.live.write() {
+            live.default_line = document
+                .lines
+                .first()
+                .cloned()
+                .or_else(|| {
+                    client.lines().ok().and_then(|lines| {
+                        lines
+                            .into_iter()
+                            .find(|line| expose_all || document.lines.contains(&line.line_id))
+                            .map(|line| line.line_id)
+                    })
+                })
+                .unwrap_or_default();
+        }
         crate::log_info!(
             "celmux-plugin-airsim: 线路分配已保存 {} expose_all={expose_all} lines={} agents={} changed={changed}",
             store.path().display(),
@@ -842,23 +920,53 @@ fn config_write(
                 .map(|value| value.trim().to_owned())
                 .unwrap_or_default()
         };
-        let p8 = read("apns_p8");
+        // The page no longer receives the key, and a save that only changes the
+        // bundle id or sandbox carries no p8. Read the stored configuration so
+        // the sender can still be rebuilt from the existing key; otherwise those
+        // changes would silently wait for a restart while the page said saved.
+        let stored = client
+            .config()
+            .ok()
+            .and_then(|value| value.get("config").cloned())
+            .unwrap_or_else(|| json!({}));
+        let stored_text = |key: &str| -> String {
+            stored
+                .get(key)
+                .and_then(Value::as_str)
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let read_or_stored = |key: &str| -> String {
+            let value = read(key);
+            if value.is_empty() || value == MASKED_SECRET {
+                stored_text(key)
+            } else {
+                value
+            }
+        };
+        let p8 = read_or_stored("apns_p8");
         // An empty key in a save is "leave it alone", not "clear it": the page
         // shows secrets masked, and a form that round-trips the mask would
         // otherwise wipe the key every time an unrelated field was saved.
         if !p8.is_empty() && p8 != MASKED_SECRET {
-            let sandbox = read("apns_sandbox");
+            let sandbox = read_or_stored("apns_sandbox");
             let pusher = crate::apns::Pusher::new(
                 &p8,
-                &read("apns_key_id"),
-                &read("apns_team_id"),
-                &read("apns_bundle_id"),
+                &read_or_stored("apns_key_id"),
+                &read_or_stored("apns_team_id"),
+                &read_or_stored("apns_bundle_id"),
                 sandbox == "true" || sandbox == "1",
             );
+            let ready = pusher.status().ready();
+            let reason = pusher.status().reason().unwrap_or_default();
             if let Ok(mut live) = relay.live.write() {
                 live.pusher = Some(Arc::new(pusher));
             }
-            crate::log_info!("celmux-plugin-airsim: APNs 凭据已更新，无需重启");
+            if ready {
+                crate::log_info!("celmux-plugin-airsim: APNs 凭据已更新，无需重启");
+            } else {
+                crate::log_warn!("celmux-plugin-airsim: APNs 凭据未就绪: {reason}");
+            }
         }
     }
 
@@ -874,6 +982,10 @@ fn config_write(
         .iter()
         .filter(|(key, _)| !is_own_state(key))
         .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_owned())))
+        // A masked value is what this page sees in place of a stored secret; it
+        // is not a new value to store. Writing it back would replace the real
+        // key with asterisks the next time any setting was saved.
+        .filter(|(_, text)| text.trim() != MASKED_SECRET)
         .collect();
     if !values.is_empty() {
         std::thread::spawn(move || {
@@ -909,15 +1021,11 @@ fn persist_config(
 /// The tail of this plugin's own log.
 fn logs(request: &Request) -> Response {
     let lines: usize = request
-        .path
-        .split_once('?')
-        .and_then(|(_, query)| {
-            query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .find(|(key, _)| *key == "lines")
-                .and_then(|(_, value)| value.parse().ok())
-        })
+        .query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "lines")
+        .and_then(|(_, value)| value.parse().ok())
         .unwrap_or(300)
         .clamp(20, 2000);
     Response::ok(json!({

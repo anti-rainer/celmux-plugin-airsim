@@ -678,7 +678,7 @@ function formatUptime(seconds) {
 // masked, so presence is what it reports.
 function apnsConfigured() {
   const config = state.config || {};
-  const hasKey = Boolean((config.apns_p8 || '').trim() && config.apns_p8 !== '********');
+  const hasKey = Boolean((config.apns_p8 || '').trim());
   const hasIds = Boolean((config.apns_key_id || '').trim() && (config.apns_team_id || '').trim());
   return hasKey && hasIds;
 }
@@ -1088,37 +1088,13 @@ function sharedPorts() {
 // because each one is a listener this process opens for every line at once.
 // --- Agent card -------------------------------------------------------------
 
-// Name and id are saved on their own: they are the agent's identity, while the
-// ports on the same card are a different concern.
+// Save the agent card as one request: identity and ports used to be two
+// concurrent POSTs of the same `/api/config` object, and the slower one could
+// overwrite the other's values on the host.
 async function saveAgent() {
   const note = document.getElementById('agent-note');
   const name = document.getElementById('agent-name-input').value.trim();
   const id = document.getElementById('agent-id-input').value.trim();
-  if (note) { note.className = 'hint'; note.textContent = '保存中…'; }
-  try {
-    const previous = ((state.agents || [])[0] || {}).agent_id || '';
-    await pluginFetch('/api/config', {
-      method: 'POST',
-      body: JSON.stringify({ values: { agent_name: name, agent_id: id } }),
-    });
-    state.config = { ...(state.config || {}), agent_name: name, agent_id: id };
-    if (note) {
-      note.className = 'hint';
-      // A new id orphans the secret the phone filed under the old one, so the
-      // operator is told instead of discovering it at the next call.
-      note.textContent = previous && id && id !== previous
-        ? `已保存。Agent ID 由 ${previous} 改为 ${id}，手机需要重新配对（重启插件后生效）。`
-        : '已保存（重启插件后生效）';
-    }
-  } catch (error) {
-    if (note) { note.className = 'hint err'; note.textContent = `保存失败：${error.message || error}`; }
-  }
-}
-
-// The two ports on the agent card, saved with it or separately as the operator
-// prefers: one button per card is fewer decisions than one per field.
-async function saveAgentPorts() {
-  const note = document.getElementById('agent-note');
   const control = Number(document.getElementById('port-control').value) || 0;
   const pcm = Number(document.getElementById('port-pcm').value) || 0;
   if (!control || !pcm) {
@@ -1131,10 +1107,26 @@ async function saveAgentPorts() {
   }
   if (note) { note.className = 'hint'; note.textContent = '保存中…'; }
   try {
-    const values = { control_port: String(control), pcm_port: String(pcm) };
-    await pluginFetch('/api/config', { method: 'POST', body: JSON.stringify({ values }) });
+    const previous = ((state.agents || [])[0] || {}).agent_id || '';
+    const values = {
+      agent_name: name,
+      agent_id: id,
+      control_port: String(control),
+      pcm_port: String(pcm),
+    };
+    await pluginFetch('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({ values }),
+    });
     state.config = { ...(state.config || {}), ...values };
-    if (note) { note.className = 'hint'; note.textContent = `已保存：配对控制 ${control}、PCM ${pcm}（重启插件后生效）`; }
+    if (note) {
+      note.className = 'hint';
+      // A new id orphans the secret the phone filed under the old one, so the
+      // operator is told instead of discovering it at the next call.
+      note.textContent = previous && id && id !== previous
+        ? `已保存。Agent ID 由 ${previous} 改为 ${id}，手机需要重新配对（重启插件后生效）。`
+        : '已保存（重启插件后生效）';
+    }
   } catch (error) {
     if (note) { note.className = 'hint err'; note.textContent = `保存失败：${error.message || error}`; }
   }
@@ -1251,7 +1243,7 @@ function closeApnsDialog() {
 // problem rather than a misconfiguration they can fix here.
 function renderApnsState() {
   const config = state.config || {};
-  const hasKey = Boolean((config.apns_p8 || '').trim() && config.apns_p8 !== '********');
+  const hasKey = Boolean((config.apns_p8 || '').trim());
   const hasIds = Boolean((config.apns_key_id || '').trim() && (config.apns_team_id || '').trim());
   const tag = document.getElementById('apns-state');
   const help = document.getElementById('apns-help');
@@ -1292,7 +1284,7 @@ async function saveApns() {
   try {
     await pluginFetch('/api/config', { method: 'POST', body: JSON.stringify({ values }) });
     state.config = { ...(state.config || {}), ...values };
-    if (note) { note.className = 'hint'; note.textContent = '已保存（重启插件后生效）'; }
+    if (note) { note.className = 'hint'; note.textContent = '已保存'; }
     renderApnsState();
   } catch (error) {
     if (note) { note.className = 'hint err'; note.textContent = `保存失败：${error.message || error}`; }
@@ -1582,7 +1574,6 @@ document.getElementById('privacy-toggle').onclick = () => {
 };
 document.getElementById('save-agent').onclick = () => {
   void saveAgent();
-  void saveAgentPorts();
 };
 document.getElementById('save-relay').onclick = () => void saveRelay();
 for (const button of document.querySelectorAll('.relay-mode')) {
